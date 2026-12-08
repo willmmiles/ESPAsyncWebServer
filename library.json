@@ -28,14 +28,9 @@
       "version": "^3.6.1",
       "platforms": [
         "espressif32",
+        "espressif8266",
         "libretiny"
       ]
-    },
-    {
-      "owner": "ESP32Async",
-      "name": "ESPAsyncTCP",
-      "version": "^2.0.0",
-      "platforms": "espressif8266"
     },
     {
       "name": "Hash",

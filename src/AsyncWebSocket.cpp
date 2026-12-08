@@ -405,7 +405,7 @@ void ClientStateImpl::_setEnded() {
 
 void ClientStateImpl::_closeNow() {
   // Its disconnect, if close() reports one, finds the client no longer listed
-#if defined(ESP8266) || defined(TARGET_RP2040) || defined(TARGET_RP2350) || defined(PICO_RP2040) || defined(PICO_RP2350)
+#if defined(TARGET_RP2040) || defined(TARGET_RP2350) || defined(PICO_RP2040) || defined(PICO_RP2350)
   _connection->close(true);  // close() waits for a poll there
 #else
   _connection->close();

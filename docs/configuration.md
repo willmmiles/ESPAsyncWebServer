@@ -31,7 +31,8 @@ Here are some recommendations to avoid them and build-time flags you can change.
   (not recommended: widens the replay window). Can also be tuned at runtime with `server.setDigestNonceTimeout()`.
 
 > [!NOTE]
-> This relates to ESP32 only, ESP8266 uses different ESPAsyncTCP lib that does not has this build options
+> On ESP8266, AsyncTCP has no task of its own, so `CONFIG_ASYNC_TCP_RUNNING_CORE`, `CONFIG_ASYNC_TCP_STACK_SIZE` and `CONFIG_ASYNC_TCP_PRIORITY` have no effect there.
+> RP2040 and RP2350 use RPAsyncTCP, which has none of these options.
 
 Recommended configurations:
 

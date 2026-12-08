@@ -17,7 +17,7 @@
 #define WS_MAX_QUEUED_MESSAGES 32
 #endif
 #elif defined(ESP8266)
-#include <ESPAsyncTCP.h>
+#include <AsyncTCP.h>
 #ifndef WS_MAX_QUEUED_MESSAGES
 #define WS_MAX_QUEUED_MESSAGES 8
 #endif

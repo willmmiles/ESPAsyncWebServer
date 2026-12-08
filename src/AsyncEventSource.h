@@ -19,7 +19,7 @@
 #define SSE_MIN_INFLIGH 2 * 1460   // allow 2 MSS packets
 #define SSE_MAX_INFLIGH 16 * 1024  // but no more than 16k, no need to blow it, since same data is kept in local Q
 #elif defined(ESP8266)
-#include <ESPAsyncTCP.h>
+#include <AsyncTCP.h>
 #ifndef SSE_MAX_QUEUED_MESSAGES
 #define SSE_MAX_QUEUED_MESSAGES 8
 #endif

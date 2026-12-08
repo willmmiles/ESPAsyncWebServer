@@ -42,7 +42,7 @@ platform = espressif8266
 lib_compat_mode = strict
 lib_ldf_mode = chain
 lib_deps =
-  ESP32Async/ESPAsyncTCP
+  ESP32Async/AsyncTCP
   ESP32Async/ESPAsyncWebServer
 ```
 
