@@ -50,7 +50,7 @@
 #include <AsyncTCP.h>
 #include <assert.h>
 #elif defined(ESP8266)
-#include <ESPAsyncTCP.h>
+#include <AsyncTCP.h>
 #elif defined(TARGET_RP2040) || defined(TARGET_RP2350) || defined(PICO_RP2040) || defined(PICO_RP2350)
 #include <RPAsyncTCP.h>
 #else
@@ -2027,12 +2027,7 @@ public:
   }
 
   tcp_state state() const {
-#ifdef ESP8266
-    // ESPAsyncTCP and RPAsyncTCP methods are not corrected declared with const for immutable ones.
-    return static_cast<tcp_state>(const_cast<AsyncWebServer *>(this)->_server.status());
-#else
     return static_cast<tcp_state>(_server.status());
-#endif
   }
 
 #if ASYNC_TCP_SSL_ENABLED
