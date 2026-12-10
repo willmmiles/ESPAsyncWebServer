@@ -3,6 +3,7 @@
 
 #include "AsyncWebSocket.h"
 #include "AsyncWebServerLogging.h"
+#include "WebResponseImpl.h"
 
 #include <libb64/cencode.h>
 
@@ -33,6 +34,21 @@
 #include <cstdarg>
 
 using namespace asyncsrv;
+
+#if defined(CONFIG_LWIP_TCP_SND_BUF_DEFAULT)
+static constexpr size_t WS_TCP_SND_BUF = CONFIG_LWIP_TCP_SND_BUF_DEFAULT;
+#elif defined(TCP_SND_BUF)  // ESP8266
+static constexpr size_t WS_TCP_SND_BUF = TCP_SND_BUF;
+#else
+static constexpr size_t WS_TCP_SND_BUF = 2 * CONFIG_LWIP_TCP_MSS;  // the least lwIP recommends
+#endif
+
+// Largest frame made from a generator, header included
+static constexpr size_t WS_MAX_GENERATED_FRAME = ASYNC_RESPONCE_BUFF_SIZE;
+
+// Call a generator only with this much space: refilling a nearly full window sends short bursts
+// that never merge back. An idle connection always has it, so there is an ack to wait for.
+static constexpr size_t WS_MIN_GENERATE_SPACE = (WS_TCP_SND_BUF / 2 < WS_MAX_GENERATED_FRAME) ? WS_TCP_SND_BUF / 2 : WS_MAX_GENERATED_FRAME;
 
 enum class AwsParseState : uint8_t {
   Start = 0,
@@ -197,6 +213,38 @@ bool AsyncWebSocketMessageBuffer::reserve(size_t size) {
 }
 
 /*
+ * AsyncWebSocketGenerator
+ */
+
+bool AsyncWebSocketGenerator::prepare(size_t space, size_t index) {
+  if (_fragment || finished()) {
+    return true;  // already prepared, but none of it was accepted
+  }
+  if (space < WS_MIN_GENERATE_SPACE) {
+    return false;
+  }
+
+  const size_t maxLen = std::min(space, WS_MAX_GENERATED_FRAME) - WS_MAX_HEADER_LEN;
+  std::unique_ptr<uint8_t[]> fragment(new (std::nothrow) uint8_t[maxLen]);
+  if (!fragment) {
+    async_ws_log_e("Failed to allocate");
+    return false;
+  }
+
+  const size_t len = _filler(fragment.get(), maxLen, index);
+  if (len == RESPONSE_TRY_AGAIN) {
+    return false;
+  }
+  if (len) {
+    _fragment = std::move(fragment);
+    _len = len;
+  } else {
+    _filler = nullptr;
+  }
+  return true;
+}
+
+/*
  * Async WebSocket Client
  */
 
@@ -288,7 +336,7 @@ private:
   bool _queueControl(AsyncWebSocketMessage &&message, bool limited = false);
   // Queues and runs; caller holds _queueLock.  Returns what _runQueue() does.
   bool _pushControl(AsyncWebSocketMessage &&message);
-  bool _queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false);
+  bool _queueMessage(AsyncWebSocketMessage &&message);
   // Caller holds _queueLock.  Returns true if it committed our Close while Closing: the caller
   // then closes the connection, once it has released the lock.
   bool _runQueue();
@@ -484,9 +532,16 @@ bool ClientStateImpl::_runQueue() {
         if (space <= WS_MAX_HEADER_LEN) {
           break;  // no space to send right now
         }
-        const size_t remaining = target.size() - _sent;
-        // The longest frame header webSocketAddFrame() writes carries a 16-bit length
-        _framePayloadLen = std::min({remaining, space - WS_MAX_HEADER_LEN, size_t(0xFFFF)});
+        if (AsyncWebSocketGenerator *generator = target.generator()) {
+          if (!generator->prepare(space, _sent)) {
+            break;  // nothing to send yet; retry on the next ack or poll
+          }
+          _framePayloadLen = generator->size();
+        } else {
+          const size_t remaining = target.size() - _sent;
+          // The longest frame header webSocketAddFrame() writes carries a 16-bit length
+          _framePayloadLen = std::min({remaining, space - WS_MAX_HEADER_LEN, size_t(0xFFFF)});
+        }
       }
       if (target.mask()) {
         _maskKey[0] = rand() % 0xFF;  // NOLINT(runtime/threadsafe_fn)
@@ -497,12 +552,13 @@ bool ClientStateImpl::_runQueue() {
     }
 
     AsyncWebSocketMessage &target = _sendingControl ? _controlQueue.front() : _messageQueue.front();
-    const bool final = _sendingControl || (_sent + _framePayloadLen == target.size());
+    AsyncWebSocketGenerator *generator = target.generator();
+    const bool final = generator ? generator->finished() : (_sendingControl || (_sent + _framePayloadLen == target.size()));
     const uint8_t frameOpcode = (_sendingControl || _sent == 0) ? target.opcode() : (uint8_t)WS_CONTINUATION;
-    uint8_t *payload = target.data();
+    const uint8_t *payload = generator ? generator->data() : target.data();
 
     // Avoid UB pointer arithmetic if payload is nullptr
-    if (payload && !_sendingControl) {
+    if (payload && !_sendingControl && !generator) {
       payload += _sent;
     }
 
@@ -540,7 +596,10 @@ bool ClientStateImpl::_runQueue() {
       }
     } else {
       _sent += framePayloadLen;
-      if (_sent >= target.size()) {
+      if (generator) {
+        generator->release();
+      }
+      if (final) {
         _messageQueue.pop_front();
         _sent = 0;
       }
@@ -609,10 +668,10 @@ bool ClientStateImpl::_pushControl(AsyncWebSocketMessage &&message) {
   return _connection->canSend() && _runQueue();
 }
 
-bool ClientStateImpl::_queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode, bool mask) {
+bool ClientStateImpl::_queueMessage(AsyncWebSocketMessage &&message) {
   asyncsrv::unique_lock_type lock(_queueLock);
 
-  if (!buffer || buffer->empty() || _phase.load(std::memory_order_relaxed) != Phase::Open) {
+  if (_phase.load(std::memory_order_relaxed) != Phase::Open) {
     return false;
   }
 
@@ -634,8 +693,8 @@ bool ClientStateImpl::_queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t o
     return false;
   }
 
-  _messageQueue.emplace_back(buffer, opcode, mask);
-  async_ws_log_v("[%s][%" PRIu32 "] QUEUE MSG (%u/%u) << %" PRIu8, _url(), _id, _messageQueue.size(), WS_MAX_QUEUED_MESSAGES, opcode);
+  _messageQueue.push_back(std::move(message));
+  async_ws_log_v("[%s][%" PRIu32 "] QUEUE MSG (%u/%u) << %" PRIu8, _url(), _id, _messageQueue.size(), WS_MAX_QUEUED_MESSAGES, _messageQueue.back().opcode());
 
   if (_connection->canSend()) {
     _runQueue();
@@ -1155,7 +1214,22 @@ bool AsyncWebSocketClient::message(AsyncWebSocketSharedBuffer buffer, uint8_t op
   if ((opcode & 0x08) != 0) {
     return (opcode & 0x0F) != WS_DISCONNECT && buffer->size() <= 125 && _state->_queueControl(AsyncWebSocketMessage(std::move(buffer), opcode, mask), true);
   }
-  return _state->_queueMessage(std::move(buffer), opcode, mask);
+  return _state->_queueMessage(AsyncWebSocketMessage(std::move(buffer), opcode, mask));
+}
+
+bool AsyncWebSocketClient::message(AwsResponseFiller filler, uint8_t opcode, bool mask) {
+  if (!filler) {
+    return false;
+  }
+  if ((opcode & 0x08) != 0) {
+    return false;
+  }
+  std::unique_ptr<AsyncWebSocketGenerator> generator(new (std::nothrow) AsyncWebSocketGenerator(std::move(filler)));
+  if (!generator) {
+    async_ws_log_e("Failed to allocate");
+    return false;
+  }
+  return _state->_queueMessage(AsyncWebSocketMessage(std::move(generator), opcode, mask));
 }
 
 bool AsyncWebSocketClient::queueIsFull() const {
@@ -1200,7 +1274,11 @@ bool AsyncWebSocketClient::text(AsyncWebSocketMessageBuffer *buffer) {
 }
 
 bool AsyncWebSocketClient::text(AsyncWebSocketSharedBuffer buffer) {
-  return _state->_queueMessage(buffer);
+  return message(std::move(buffer), WS_TEXT);
+}
+
+bool AsyncWebSocketClient::text(AwsResponseFiller filler) {
+  return message(std::move(filler), WS_TEXT);
 }
 
 bool AsyncWebSocketClient::text(const uint8_t *message, size_t len) {
@@ -1253,7 +1331,11 @@ bool AsyncWebSocketClient::binary(AsyncWebSocketMessageBuffer *buffer) {
 }
 
 bool AsyncWebSocketClient::binary(AsyncWebSocketSharedBuffer buffer) {
-  return _state->_queueMessage(buffer, WS_BINARY);
+  return message(std::move(buffer), WS_BINARY);
+}
+
+bool AsyncWebSocketClient::binary(AwsResponseFiller filler) {
+  return message(std::move(filler), WS_BINARY);
 }
 
 bool AsyncWebSocketClient::binary(const uint8_t *message, size_t len) {
@@ -1646,6 +1728,10 @@ bool AsyncWebSocket::text(uint32_t id, AsyncWebSocketSharedBuffer buffer) {
   AsyncWebSocketClientPtr c = client(id);
   return c && c->text(buffer);
 }
+bool AsyncWebSocket::text(uint32_t id, AwsResponseFiller filler) {
+  AsyncWebSocketClientPtr c = client(id);
+  return c && c->text(std::move(filler));
+}
 
 AsyncWebSocket::SendStatus AsyncWebSocket::textAll(const uint8_t *message, size_t len) {
   return textAll(makeSharedBuffer(message, len));
@@ -1706,6 +1792,21 @@ AsyncWebSocket::SendStatus AsyncWebSocket::textAll(AsyncWebSocketSharedBuffer bu
   });
   return hit == 0 ? DISCARDED : (miss == 0 ? ENQUEUED : PARTIALLY_ENQUEUED);
 }
+AsyncWebSocket::SendStatus AsyncWebSocket::textAll(const AwsResponseFiller &filler) {
+  size_t hit = 0;
+  size_t miss = 0;
+  _forEachClient([&hit, &miss, &filler](AsyncWebSocketClient &c) {
+    if (c.status() != WS_CONNECTED) {
+      return;
+    }
+    if (c.text(filler)) {
+      hit++;
+    } else {
+      miss++;
+    }
+  });
+  return hit == 0 ? DISCARDED : (miss == 0 ? ENQUEUED : PARTIALLY_ENQUEUED);
+}
 
 bool AsyncWebSocket::binary(uint32_t id, const uint8_t *message, size_t len) {
   AsyncWebSocketClientPtr c = client(id);
@@ -1746,6 +1847,10 @@ bool AsyncWebSocket::binary(uint32_t id, AsyncWebSocketMessageBuffer *buffer) {
 bool AsyncWebSocket::binary(uint32_t id, AsyncWebSocketSharedBuffer buffer) {
   AsyncWebSocketClientPtr c = client(id);
   return c && c->binary(buffer);
+}
+bool AsyncWebSocket::binary(uint32_t id, AwsResponseFiller filler) {
+  AsyncWebSocketClientPtr c = client(id);
+  return c && c->binary(std::move(filler));
 }
 
 AsyncWebSocket::SendStatus AsyncWebSocket::binaryAll(const uint8_t *message, size_t len) {
@@ -1791,6 +1896,21 @@ AsyncWebSocket::SendStatus AsyncWebSocket::binaryAll(AsyncWebSocketSharedBuffer 
       return;
     }
     if (c.binary(buffer)) {
+      hit++;
+    } else {
+      miss++;
+    }
+  });
+  return hit == 0 ? DISCARDED : (miss == 0 ? ENQUEUED : PARTIALLY_ENQUEUED);
+}
+AsyncWebSocket::SendStatus AsyncWebSocket::binaryAll(const AwsResponseFiller &filler) {
+  size_t hit = 0;
+  size_t miss = 0;
+  _forEachClient([&hit, &miss, &filler](AsyncWebSocketClient &c) {
+    if (c.status() != WS_CONNECTED) {
+      return;
+    }
+    if (c.binary(filler)) {
       hit++;
     } else {
       miss++;
