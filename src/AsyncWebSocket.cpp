@@ -62,23 +62,14 @@ static AsyncWebSocketSharedBuffer makeSharedBuffer(const uint8_t *message, size_
   }
 }
 
-static size_t webSocketSendFrameWindow(AsyncClient *client) {
-  if (!client || !client->canSend()) {
-    return 0;
-  }
-  size_t space = client->space();
-  if (space < 9) {
-    return 0;
-  }
-  return space - 8;
-}
-
 // wire header length for a frame with this payload length/masking -- pure
 // function of RFC 6455 framing rules, cheap enough to recompute on demand
 // rather than cache
 static uint8_t webSocketFrameHeaderLen(size_t payloadLen, bool mask) {
   return 2 + (mask ? 4 : 0) + ((payloadLen > 125) ? 2 : 0);
 }
+
+static constexpr size_t WS_MAX_HEADER_LEN = 8;
 
 // Stack-allocated chunk size for masking payload data
 static constexpr size_t WS_MASK_CHUNK_SIZE = 128;
@@ -277,6 +268,8 @@ void AsyncWebSocketClient::_runQueue(asyncsrv::unique_lock_type &lock) {
   }
 
   bool needs_send = false;
+  // Read once: acks arriving during the run are left for _onAck(), so the run is bounded.
+  size_t space = _client->canSend() ? _client->space() : 0;
   while (true) {
     if (_frameSent == 0) {
       // idle: pick the next target by priority (control first)
@@ -292,12 +285,11 @@ void AsyncWebSocketClient::_runQueue(asyncsrv::unique_lock_type &lock) {
       if (_sendingControl) {
         _framePayloadLen = target.size();
       } else {
-        const size_t window = webSocketSendFrameWindow(_client);
-        if (!window) {
+        if (space <= WS_MAX_HEADER_LEN) {
           break;  // no space to send right now
         }
         const size_t remaining = target.size() - _sent;
-        _framePayloadLen = std::min(remaining, window);
+        _framePayloadLen = std::min(remaining, space - WS_MAX_HEADER_LEN);
       }
       if (target.mask()) {
         _maskKey[0] = rand() % 0xFF;  // NOLINT(runtime/threadsafe_fn)
@@ -325,6 +317,7 @@ void AsyncWebSocketClient::_runQueue(asyncsrv::unique_lock_type &lock) {
     );
 
     _frameSent += added;
+    space -= std::min(space, added);  // the real window may have grown past ours
     needs_send |= (added > 0);
 
     const size_t frameLen = webSocketFrameHeaderLen(_framePayloadLen, target.mask()) + _framePayloadLen;
