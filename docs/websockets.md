@@ -229,6 +229,39 @@ void sendDataWs(AsyncWebSocketClient * client)
 }
 ```
 
+### Sending a message too large to hold in memory
+
+`text()`, `binary()`, `textAll()`, `binaryAll()` and `message()` also accept a generator: a callback that writes the message one fragment at a time, as the connection has room for it. The client receives the fragments as a single message.
+
+```cpp
+const size_t count = ledCount();
+client->binary([count](uint8_t *buf, size_t maxLen, size_t index) -> size_t {
+  size_t led = index / 3;
+  size_t n = 0;
+  while (led < count && n + 3 <= maxLen) {
+    readLed(led++, buf + n);
+    n += 3;
+  }
+  return n;
+});
+```
+
+The generator returns the number of bytes it wrote to `buf`, at most `maxLen`. `index` is the total it has returned so far. It can also return:
+
+- `0` to end the message. It is not called again.
+- `RESPONSE_TRY_AGAIN` if it has nothing to send yet, or needs a larger `maxLen`. It is called again after the next ack or poll.
+
+`maxLen` varies between calls, up to about two TCP segments.
+
+Rules for generators:
+
+- A generator must not use any `AsyncWebSocket` or `AsyncWebSocketClient`. It is called with the client's queue locked.
+- It must not wait for a lock that another task may hold while using one of those objects, or the two tasks can deadlock.
+- It may be called, and destroyed, on the async task or on any task that sends to the client.
+- It is copied for each client by `textAll()` and `binaryAll()`. Keep the position in the message in `index` or in captures held by value, not in anything the copies share.
+
+Other messages to the same client wait until the generator ends its message, so check `client->queueLen()` before sending periodic updates this way. A message that has started cannot be withdrawn: a generator that cannot continue returns `0`, and the client receives a truncated message.
+
 ### Limiting the number of web socket clients
 
 Browsers sometimes do not correctly close the websocket connection, even when the close() function is called in javascript. This will eventually exhaust the web server's resources and will cause the server to crash. Periodically calling the cleanClients() function from the main loop() function limits the number of clients by closing the oldest client when the maximum number of clients has been exceeded. This can called be every cycle, however, if you wish to use less power, then calling as infrequently as once per second is sufficient.

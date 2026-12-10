@@ -139,6 +139,33 @@ public:
   }
 };
 
+// Payload of a message that a callback produces one fragment at a time.
+class AsyncWebSocketGenerator {
+private:
+  AwsResponseFiller _filler;             // empty once it has reported the end of the message
+  std::unique_ptr<uint8_t[]> _fragment;  // produced, but not yet fully add()'ed
+  size_t _len{0};
+
+public:
+  explicit AsyncWebSocketGenerator(AwsResponseFiller &&filler) : _filler(std::move(filler)) {}
+
+  // Have the next frame's payload ready; false if there is none yet.
+  bool prepare(size_t space, size_t index);
+  void release() {
+    _fragment.reset();
+    _len = 0;
+  }
+  bool finished() const {
+    return !_filler;
+  }
+  const uint8_t *data() const {
+    return _fragment.get();
+  }
+  size_t size() const {
+    return _len;
+  }
+};
+
 // Pure payload holder -- no send-progress state. Lives only in
 // AsyncWebSocketClient's _controlQueue/_messageQueue; all in-flight frame
 // tracking lives on the client, since only one frame may be outstanding
@@ -146,12 +173,15 @@ public:
 class AsyncWebSocketMessage {
 private:
   AsyncWebSocketSharedBuffer _WSbuffer;
+  std::unique_ptr<AsyncWebSocketGenerator> _generator;  // in place of _WSbuffer
   uint8_t _opcode{WS_TEXT};
   bool _mask{false};
 
 public:
   AsyncWebSocketMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false)
     : _WSbuffer{buffer}, _opcode(opcode & 0x0F), _mask{mask} {}
+  AsyncWebSocketMessage(std::unique_ptr<AsyncWebSocketGenerator> generator, uint8_t opcode, bool mask)
+    : _generator{std::move(generator)}, _opcode(opcode & 0x0F), _mask{mask} {}
 
   bool isControl() const {
     return _opcode >= WS_DISCONNECT;
@@ -167,6 +197,9 @@ public:
   }
   uint8_t *data() const {
     return _WSbuffer ? _WSbuffer->data() : nullptr;
+  }
+  AsyncWebSocketGenerator *generator() const {
+    return _generator.get();
   }
 };
 
@@ -201,7 +234,7 @@ private:
   std::unique_ptr<uint8_t[]> _pbuffer;  // Payload buffer for torn control frames
 
   bool _queueControl(uint8_t opcode, const uint8_t *data = nullptr, size_t len = 0, bool mask = false);
-  bool _queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false);
+  bool _queueMessage(AsyncWebSocketMessage &&message);
   // caller must hold _queue_lock via `lock`; _runQueue may unlock() it (e.g.
   // before a close() that can synchronously destroy *this) and never touch
   // `this` again afterward -- callers must do the same once this returns.
@@ -298,15 +331,20 @@ public:
   }
 
   // data packets
-  bool message(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false) {
-    return _queueMessage(buffer, opcode, mask);
-  }
+  bool message(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false);
+
+  // Send a message without holding all of it in memory: filler(buf, maxLen, index) is called for
+  // each fragment as the connection has room. It returns the bytes written, 0 to end the message,
+  // or RESPONSE_TRY_AGAIN. It must not use any AsyncWebSocket or AsyncWebSocketClient, nor wait for
+  // a lock that another task may hold while using one. See docs/websockets.md.
+  bool message(AwsResponseFiller filler, uint8_t opcode = WS_TEXT, bool mask = false);
   bool queueIsFull() const;
   size_t queueLen() const;
 
   size_t printf(const char *format, ...) __attribute__((format(printf, 2, 3)));
 
   bool text(AsyncWebSocketSharedBuffer buffer);
+  bool text(AwsResponseFiller filler);
   bool text(const uint8_t *message, size_t len);
   bool text(const char *message, size_t len);
   bool text(const char *message);
@@ -314,6 +352,7 @@ public:
   bool text(AsyncWebSocketMessageBuffer *buffer);
 
   bool binary(AsyncWebSocketSharedBuffer buffer);
+  bool binary(AwsResponseFiller filler);
   bool binary(const uint8_t *message, size_t len);
   bool binary(const char *message, size_t len);
   bool binary(const char *message);
@@ -392,6 +431,7 @@ public:
   bool text(uint32_t id, const String &message);
   bool text(uint32_t id, AsyncWebSocketMessageBuffer *buffer);
   bool text(uint32_t id, AsyncWebSocketSharedBuffer buffer);
+  bool text(uint32_t id, AwsResponseFiller filler);
 
   SendStatus textAll(const uint8_t *message, size_t len);
   SendStatus textAll(const char *message, size_t len);
@@ -399,6 +439,7 @@ public:
   SendStatus textAll(const String &message);
   SendStatus textAll(AsyncWebSocketMessageBuffer *buffer);
   SendStatus textAll(AsyncWebSocketSharedBuffer buffer);
+  SendStatus textAll(const AwsResponseFiller &filler);  // each client gets its own copy of filler
 
   bool binary(uint32_t id, const uint8_t *message, size_t len);
   bool binary(uint32_t id, const char *message, size_t len);
@@ -406,6 +447,7 @@ public:
   bool binary(uint32_t id, const String &message);
   bool binary(uint32_t id, AsyncWebSocketMessageBuffer *buffer);
   bool binary(uint32_t id, AsyncWebSocketSharedBuffer buffer);
+  bool binary(uint32_t id, AwsResponseFiller filler);
 
   SendStatus binaryAll(const uint8_t *message, size_t len);
   SendStatus binaryAll(const char *message, size_t len);
@@ -413,6 +455,7 @@ public:
   SendStatus binaryAll(const String &message);
   SendStatus binaryAll(AsyncWebSocketMessageBuffer *buffer);
   SendStatus binaryAll(AsyncWebSocketSharedBuffer buffer);
+  SendStatus binaryAll(const AwsResponseFiller &filler);  // each client gets its own copy of filler
 
   size_t printf(uint32_t id, const char *format, ...) __attribute__((format(printf, 3, 4)));
   size_t printfAll(const char *format, ...) __attribute__((format(printf, 2, 3)));
