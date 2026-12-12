@@ -96,17 +96,19 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
 }
 
 AsyncWebServerRequest::~AsyncWebServerRequest() {
+  // Before the client: deleting the client can run a queue's next request, which may need
+  // what this response holds.
+  if (_response) {
+    delete _response;
+    _response = nullptr;
+  }
+
   if (_client) {
     // usually it is _client's disconnect triggers object destruct, but for completeness we define behavior
     // if for some reason *this will be destructed while client is still connected
     _client->onDisconnect(nullptr);
     delete _client;
     _client = nullptr;
-  }
-
-  if (_response) {
-    delete _response;
-    _response = nullptr;
   }
 
   if (_tempObject != NULL) {
@@ -1695,6 +1697,7 @@ AsyncClient *AsyncWebServerRequest::clientRelease() {
   c->onTimeout({}, nullptr);
   c->onData({}, nullptr);
   c->onPoll({}, nullptr);
+  c->onConnect({}, nullptr);  // a queue's token: the request is done
   // Now that we are no longer bound to the client, self-destruct at the earliest opportunity by moving the shared pointer to a local.
   // This will decrement the reference count and delete the object when this function ends if there are no other references.
   // If this function is called by an _onAck handler or the like, the local lock will keep the request object in scope until the handler returns, preventing a use-after-free.

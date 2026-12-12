@@ -2,6 +2,7 @@
 // Copyright 2016-2026 Hristo Gochkov, Mathieu Carbou, Emil Muratov, Will Miles
 
 #include "WebAuthentication.h"
+#include "AsyncWebServerLogging.h"
 #include <ESPAsyncWebServer.h>
 
 #include <list>
@@ -297,4 +298,234 @@ void AsyncRateLimitMiddleware::run(AsyncWebServerRequest *request, ArMiddlewareN
     response->addHeader(asyncsrv::T_retry_after, retryAfterSeconds);
     request->send(response);
   }
+}
+
+class AsyncQueueMiddleware::Placeholder : public AsyncWebServerResponse {
+public:
+  explicit Placeholder(AsyncQueueMiddleware *queue) : _queue(queue) {}
+
+  // The request's poll; acks are ignored.  May delete this, as resuming the request discards it:
+  // touch no member after the tick.
+  size_t _ack(AsyncWebServerRequest *request, size_t len, uint32_t time) override {
+    (void)time;
+    if (!len) {
+      _queue->_tick(request);
+    }
+    return 0;
+  }
+
+private:
+  AsyncQueueMiddleware *const _queue;
+};
+
+AsyncQueueMiddleware::AsyncQueueMiddleware(size_t capacity, Gate gate, void *arg)
+  : _capacity(capacity), _gate(gate), _arg(arg), _waiting(new(std::nothrow) AsyncWebServerRequestPtr[capacity]) {}
+
+size_t AsyncQueueMiddleware::active() const {
+  asyncsrv::lock_guard_type lock(_lock);
+  return _active;
+}
+
+size_t AsyncQueueMiddleware::waiting() const {
+  asyncsrv::lock_guard_type lock(_lock);
+  size_t n = 0;
+  for (size_t i = 0; i < _count; ++i) {
+    n += !_waiting[i].expired();
+  }
+  return n;
+}
+
+// Must hold the lock.
+void AsyncQueueMiddleware::_prune() {
+  size_t kept = 0;
+  for (size_t i = 0; i < _count; ++i) {
+    if (!_waiting[i].expired()) {
+      if (kept != i) {
+        _waiting[kept] = std::move(_waiting[i]);
+      }
+      ++kept;
+    }
+  }
+  for (size_t i = kept; i < _count; ++i) {
+    _waiting[i].reset();
+  }
+  _count = kept;
+}
+
+// Must hold the lock.
+void AsyncQueueMiddleware::_remove(size_t i) {
+  for (++i; i < _count; ++i) {
+    _waiting[i - 1] = std::move(_waiting[i]);
+  }
+  _waiting[--_count].reset();
+}
+
+// Must hold the lock.  Returns false if the request could not be put in the queue.
+bool AsyncQueueMiddleware::_wait(AsyncWebServerRequest *request) {
+  // A paused request would send the placeholder.
+  if (!_waiting || _count == _capacity || request->isPaused()) {
+    return false;
+  }
+  Placeholder *placeholder = new (std::nothrow) Placeholder(this);
+  if (!placeholder) {
+    return false;
+  }
+  request->send(placeholder);
+  _waiting[_count++] = request->shared_from_this();
+  request->pause();
+  return true;
+}
+
+// Offers the queue only for the first request still waiting: every waiting request ticks.
+void AsyncQueueMiddleware::_tick(AsyncWebServerRequest *request) {
+  {
+    asyncsrv::lock_guard_type lock(_lock);
+    size_t i = 0;
+    while (i < _count && _waiting[i].expired()) {
+      ++i;
+    }
+    if (i == _count || _waiting[i].lock().get() != request) {
+      return;
+    }
+  }
+  _offer();
+}
+
+// Counts the request as active until its connection lets go of the token.
+void AsyncQueueMiddleware::_bind(AsyncWebServerRequest *request) {
+  std::shared_ptr<AsyncQueueMiddleware> token(this, [](AsyncQueueMiddleware *queue) {
+    queue->_release();
+  });
+  request->client()->onConnect(
+    [token](void *, AsyncClient *) {
+      // never called: the server accepted the connection
+    },
+    nullptr
+  );
+}
+
+void AsyncQueueMiddleware::_release() {
+  {
+    asyncsrv::lock_guard_type lock(_lock);
+    --_active;
+  }
+  _offer();
+}
+
+// Offers each of the first `limit` waiting requests its turn, in order; one the gate refuses
+// gives way to the next.  A deferred request goes to the back, beyond the pass.
+void AsyncQueueMiddleware::_pass(size_t limit) {
+  size_t i = 0;
+  {
+    asyncsrv::lock_guard_type lock(_lock);
+    _prune();
+    limit = std::min(limit, _count);
+  }
+  for (; limit; --limit) {
+    std::shared_ptr<AsyncWebServerRequest> request;
+    {
+      asyncsrv::lock_guard_type lock(_lock);
+      if (i == _count) {
+        return;  // the rest left meanwhile
+      }
+      request = _waiting[i].lock();
+      if (request && !_gate(request.get(), _active, _arg)) {
+        ++i;
+        continue;
+      }
+      _remove(i);
+      if (!request) {
+        continue;
+      }
+      ++_active;
+    }
+    _bind(request.get());
+    _resuming = request.get();
+    request->resume();
+    _resuming = nullptr;
+  }
+}
+
+// Returns whether every waiting request had its turn: false if a pass was already under way, as
+// it will offer again.
+bool AsyncQueueMiddleware::_offer(size_t limit) {
+  {
+    asyncsrv::lock_guard_type lock(_lock);
+    if (_offering != IDLE) {
+      _offering = AGAIN;
+      return false;
+    }
+    _offering = OFFERING;
+  }
+  for (;;) {
+    _pass(limit);
+    asyncsrv::lock_guard_type lock(_lock);
+    if (_offering != AGAIN) {
+      _offering = IDLE;
+      return true;
+    }
+    _offering = OFFERING;
+    limit = SIZE_MAX;
+  }
+}
+
+void AsyncQueueMiddleware::defer(AsyncWebServerRequest *request) {
+  bool waiting;
+  size_t before;
+  uint8_t offering;
+  {
+    asyncsrv::lock_guard_type lock(_lock);
+    waiting = _wait(request);
+    before = _count - waiting;
+    // Releasing its token must not offer the request its turn again from within its handler.
+    offering = _offering;
+    _offering = OFFERING;
+  }
+  if (!waiting) {
+    if (request->isPaused()) {
+      async_ws_log_e("Cannot defer a paused request");
+      asyncsrv::lock_guard_type lock(_lock);
+      _offering = offering;
+      return;
+    }
+    async_ws_log_e("Queue full");
+    request->sendRawResponse(asyncsrv::T_HTTP_503_HEAD);
+  }
+  request->client()->onConnect(nullptr, nullptr);
+  {
+    asyncsrv::lock_guard_type lock(_lock);
+    _offering = offering;  // without the AGAIN its own release asked for
+  }
+  if (offering == IDLE) {
+    // The place it left, for those waiting before it.  A pass under way goes on to them anyway.
+    _offer(before);
+  }
+}
+
+void AsyncQueueMiddleware::run(AsyncWebServerRequest *request, ArMiddlewareNext next) {
+  if (request != _resuming) {
+    const bool may_pass = _offer();
+    bool admitted = false;
+    bool full = false;
+    {
+      asyncsrv::lock_guard_type lock(_lock);
+      if (_active + _count >= _capacity) {
+        full = true;
+      } else if (may_pass && _gate(request, _active, _arg)) {
+        ++_active;
+        admitted = true;
+      } else {
+        full = !_wait(request);
+      }
+    }
+    if (full) {
+      request->sendRawResponse(asyncsrv::T_HTTP_503_HEAD);
+      return;
+    }
+    if (!admitted) {
+      return;
+    }
+    _bind(request);
+  }
+  next();
 }

@@ -1706,6 +1706,71 @@ private:
   std::list<uint32_t> _requestTimes;
 };
 
+// Limits the requests being handled at once; the others wait, paused, in order of arrival.  A
+// waiting request the gate refuses gives way to those behind it.  A request that waits runs the
+// chain again from the start, so add this before any middleware that must see each request once.
+// A request counts as active until its connection is closed or released; this uses the
+// connection's onConnect() slot, so a request can pass through only one queue.  A waiting
+// request's response is a placeholder, which polls the queue and gives way to the one its handler
+// sends.  Waiting requests are handled on the task that lets them in: normally the server's.
+class AsyncQueueMiddleware : public AsyncMiddleware {
+public:
+  // Whether to handle `request` now, with `active` others in progress; `arg` is the
+  // constructor's.  Called with the queue locked: must not block.
+  using Gate = bool (*)(AsyncWebServerRequest *request, size_t active, void *arg);
+
+  // Beyond `capacity` requests, active and waiting, new ones are answered 503.
+  // Must outlive every request it admits or holds waiting.
+  AsyncQueueMiddleware(size_t capacity, Gate gate, void *arg = nullptr);
+
+  // 0 if the queue could not be allocated: then every request the gate refuses is answered 503.
+  size_t capacity() const {
+    return _waiting ? _capacity : 0;
+  }
+  size_t active() const;
+  size_t waiting() const;
+
+  // For a handler that cannot answer yet, before any pause() or send(): puts the request at the
+  // back of the queue, to be handled again later from the start of the chain.
+  void defer(AsyncWebServerRequest *request);
+
+  // Reconsiders the waiting requests, as their connections' polls do.  Call to do so sooner,
+  // when one may have become admissible; those it lets in are handled on the calling task.
+  void poll() {
+    _offer();
+  }
+
+  void run(AsyncWebServerRequest *request, ArMiddlewareNext next) override;
+
+private:
+  class Placeholder;
+
+  enum : uint8_t {
+    IDLE,
+    OFFERING,
+    AGAIN,  // offering, and something changed meanwhile: offer again
+  };
+
+  const size_t _capacity;
+  const Gate _gate;
+  void *const _arg;
+  mutable asyncsrv::mutex_type _lock;
+  std::unique_ptr<AsyncWebServerRequestPtr[]> _waiting;  // oldest first; null if not allocated
+  size_t _count = 0;                                     // waiting
+  size_t _active = 0;
+  AsyncWebServerRequest *_resuming = nullptr;
+  uint8_t _offering = IDLE;
+
+  void _prune();
+  void _remove(size_t i);
+  bool _wait(AsyncWebServerRequest *request);
+  void _tick(AsyncWebServerRequest *request);
+  void _bind(AsyncWebServerRequest *request);
+  void _release();
+  void _pass(size_t limit);
+  bool _offer(size_t limit = SIZE_MAX);
+};
+
 /*
  * REWRITE :: One instance can be handle any Request (done by the Server)
  * */
