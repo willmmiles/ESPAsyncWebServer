@@ -1005,6 +1005,12 @@ public:
    */
   AsyncWebServerRequestPtr pause();
 
+  /**
+   * @brief Handle a paused request again, from the start of its middleware chain, discarding
+   * any response it has.  Does nothing if the request is not paused, or its client has disconnected.
+   */
+  void resume();
+
   bool isPaused() const {
     return _paused;
   }

@@ -1183,6 +1183,19 @@ AsyncWebServerRequestPtr AsyncWebServerRequest::pause() {
   return _this;
 }
 
+void AsyncWebServerRequest::resume() {
+  std::shared_ptr<AsyncWebServerRequest> self = _this;  // Ensure we stay in scope over the function
+  if (!self || !_paused) {
+    return;
+  }
+  _paused = false;
+  // Handled afresh: any response set before the pause is the chain's to set again.
+  delete _response;
+  _response = nullptr;
+  _runMiddlewareChain();
+  _send();
+}
+
 void AsyncWebServerRequest::abort() {
   if (!_sent) {
     _sent = true;
