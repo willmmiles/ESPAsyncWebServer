@@ -249,6 +249,8 @@ private:
   std::unique_ptr<uint8_t[]> _pbuffer;  // Payload buffer for torn control frames
 
   bool _queueControl(uint8_t opcode, const uint8_t *data = nullptr, size_t len = 0, bool mask = false);
+  // limited: refused once the control queue holds WS_MAX_QUEUED_MESSAGES, like a message
+  bool _queueControl(AsyncWebSocketMessage &&message, bool limited = false);
   bool _queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false);
   // caller must hold _queue_lock via `lock`; _runQueue may unlock() it (e.g.
   // before a close() that can synchronously deliver the disconnect) and never
@@ -543,21 +545,28 @@ bool AsyncWebSocketClientState::canSend() const {
 }
 
 bool AsyncWebSocketClientState::_queueControl(uint8_t opcode, const uint8_t *data, size_t len, bool mask) {
-  asyncsrv::unique_lock_type lock(_queue_lock);
-
-  // Only a Close frame may follow the decision to close, and nothing may follow it
-  if (_status.load(std::memory_order_relaxed) != (opcode == WS_DISCONNECT ? WS_DISCONNECTING : WS_CONNECTED)) {
-    return false;
-  }
-
   if (!data) {
     len = 0;
   } else if (len > 125) {
     return false;  // more than a control frame can carry
   }
   AsyncWebSocketSharedBuffer buffer = len ? makeSharedBuffer(data, len) : AsyncWebSocketSharedBuffer{};
-  _controlQueue.emplace_back(buffer, opcode, len && mask);
-  async_ws_log_v("[%s][%" PRIu32 "] QUEUE CTRL (%u) << %" PRIu8, _url(), _clientId, _controlQueue.size(), opcode);
+  return _queueControl(AsyncWebSocketMessage(std::move(buffer), opcode, len && mask));
+}
+
+bool AsyncWebSocketClientState::_queueControl(AsyncWebSocketMessage &&message, bool limited) {
+  asyncsrv::unique_lock_type lock(_queue_lock);
+
+  // Only a Close frame may follow the decision to close, and nothing may follow it
+  if (_status.load(std::memory_order_relaxed) != (message.opcode() == WS_DISCONNECT ? WS_DISCONNECTING : WS_CONNECTED)) {
+    return false;
+  }
+  if (limited && _controlQueue.size() >= WS_MAX_QUEUED_MESSAGES) {
+    return false;
+  }
+
+  _controlQueue.push_back(std::move(message));
+  async_ws_log_v("[%s][%" PRIu32 "] QUEUE CTRL (%u) << %" PRIu8, _url(), _clientId, _controlQueue.size(), _controlQueue.back().opcode());
 
   if (_client->canSend()) {
     _runQueue(lock);
@@ -1058,7 +1067,14 @@ uint16_t AsyncWebSocketClient::keepAlivePeriod() {
 }
 
 bool AsyncWebSocketClient::message(AsyncWebSocketSharedBuffer buffer, uint8_t opcode, bool mask) {
-  return _state->_queueMessage(buffer, opcode, mask);
+  if (!buffer || buffer->empty()) {
+    return false;
+  }
+  // control frames may not be fragmented, so they must fit in one frame; close() sends Close
+  if ((opcode & 0x08) != 0) {
+    return (opcode & 0x0F) != WS_DISCONNECT && buffer->size() <= 125 && _state->_queueControl(AsyncWebSocketMessage(std::move(buffer), opcode, mask), true);
+  }
+  return _state->_queueMessage(std::move(buffer), opcode, mask);
 }
 
 bool AsyncWebSocketClient::queueIsFull() const {
