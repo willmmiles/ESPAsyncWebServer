@@ -1623,14 +1623,17 @@ AsyncWebSocket::SendStatus AsyncWebSocket::binaryAll(AsyncWebSocketSharedBuffer 
 
 size_t AsyncWebSocket::printf(uint32_t id, const char *format, ...) {
   AsyncWebSocketClientPtr c = client(id);
-  if (c) {
-    va_list arg;
-    va_start(arg, format);
-    size_t len = c->printf(format, arg);
-    va_end(arg);
-    return len;
+  if (!c) {
+    return 0;
   }
-  return 0;
+
+  va_list arg;
+  va_start(arg, format);
+  size_t len;
+  std::unique_ptr<char[]> buffer = formatMessage(vsnprintf, len, format, arg);
+  va_end(arg);
+
+  return buffer && c->text(buffer.get(), len) ? len : 0;
 }
 
 size_t AsyncWebSocket::printfAll(const char *format, ...) {
@@ -1646,14 +1649,17 @@ size_t AsyncWebSocket::printfAll(const char *format, ...) {
 #ifdef ESP8266
 size_t AsyncWebSocket::printf_P(uint32_t id, PGM_P formatP, ...) {
   AsyncWebSocketClientPtr c = client(id);
-  if (c != NULL) {
-    va_list arg;
-    va_start(arg, formatP);
-    size_t len = c->printf_P(formatP, arg);
-    va_end(arg);
-    return len;
+  if (!c) {
+    return 0;
   }
-  return 0;
+
+  va_list arg;
+  va_start(arg, formatP);
+  size_t len;
+  std::unique_ptr<char[]> buffer = formatMessage(vsnprintf_P, len, formatP, arg);
+  va_end(arg);
+
+  return buffer && c->text(buffer.get(), len) ? len : 0;
 }
 
 size_t AsyncWebSocket::printfAll_P(PGM_P formatP, ...) {
