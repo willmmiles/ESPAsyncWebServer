@@ -63,6 +63,28 @@ static AsyncWebSocketSharedBuffer makeSharedBuffer(const uint8_t *message, size_
   }
 }
 
+// What format makes of arg, through vformat (vsnprintf, or vsnprintf_P): null if it is empty or
+// cannot be allocated.  Its length goes in len.
+static std::unique_ptr<char[]> formatMessage(int (*vformat)(char *, size_t, const char *, va_list), size_t &len, const char *format, va_list arg) {
+  va_list measure;
+  va_copy(measure, arg);
+  len = vformat(nullptr, 0, format, measure);
+  va_end(measure);
+
+  if (len == 0) {
+    return nullptr;
+  }
+
+  std::unique_ptr<char[]> buffer(new (std::nothrow) char[len + 1]);
+  if (!buffer) {
+    async_ws_log_e("Failed to allocate");
+    return nullptr;
+  }
+
+  len = vformat(buffer.get(), len + 1, format, arg);
+  return buffer;
+}
+
 static size_t webSocketSendFrameWindow(AsyncClient *client) {
   if (!client || !client->canSend()) {
     return 0;
@@ -1049,48 +1071,22 @@ bool AsyncWebSocketClient::canSend() const {
 size_t AsyncWebSocketClient::printf(const char *format, ...) {
   va_list arg;
   va_start(arg, format);
-  size_t len = vsnprintf(nullptr, 0, format, arg);
+  size_t len;
+  std::unique_ptr<char[]> buffer = formatMessage(vsnprintf, len, format, arg);
   va_end(arg);
 
-  if (len == 0) {
-    return 0;
-  }
-
-  std::unique_ptr<char[]> buffer(new (std::nothrow) char[len + 1]);
-  if (!buffer) {
-    async_ws_log_e("Failed to allocate");
-    return 0;
-  }
-
-  va_start(arg, format);
-  len = vsnprintf(buffer.get(), len + 1, format, arg);
-  va_end(arg);
-
-  return text(buffer.get(), len) ? len : 0;
+  return buffer && text(buffer.get(), len) ? len : 0;
 }
 
 #ifdef ESP8266
 size_t AsyncWebSocketClient::printf_P(PGM_P formatP, ...) {
   va_list arg;
   va_start(arg, formatP);
-  size_t len = vsnprintf_P(nullptr, 0, formatP, arg);
+  size_t len;
+  std::unique_ptr<char[]> buffer = formatMessage(vsnprintf_P, len, formatP, arg);
   va_end(arg);
 
-  if (len == 0) {
-    return 0;
-  }
-
-  std::unique_ptr<char[]> buffer(new (std::nothrow) char[len + 1]);
-  if (!buffer) {
-    async_ws_log_e("Failed to allocate");
-    return 0;
-  }
-
-  va_start(arg, formatP);
-  len = vsnprintf_P(buffer.get(), len + 1, formatP, arg);
-  va_end(arg);
-
-  return text(buffer.get(), len) ? len : 0;
+  return buffer && text(buffer.get(), len) ? len : 0;
 }
 #endif
 
@@ -1640,24 +1636,11 @@ size_t AsyncWebSocket::printf(uint32_t id, const char *format, ...) {
 size_t AsyncWebSocket::printfAll(const char *format, ...) {
   va_list arg;
   va_start(arg, format);
-  size_t len = vsnprintf(nullptr, 0, format, arg);
+  size_t len;
+  std::unique_ptr<char[]> buffer = formatMessage(vsnprintf, len, format, arg);
   va_end(arg);
 
-  if (len == 0) {
-    return 0;
-  }
-
-  std::unique_ptr<char[]> buffer(new (std::nothrow) char[len + 1]);
-  if (!buffer) {
-    async_ws_log_e("Failed to allocate");
-    return 0;
-  }
-
-  va_start(arg, format);
-  len = vsnprintf(buffer.get(), len + 1, format, arg);
-  va_end(arg);
-
-  return textAll(buffer.get(), len) == DISCARDED ? 0 : len;
+  return buffer && textAll(buffer.get(), len) != DISCARDED ? len : 0;
 }
 
 #ifdef ESP8266
@@ -1676,24 +1659,11 @@ size_t AsyncWebSocket::printf_P(uint32_t id, PGM_P formatP, ...) {
 size_t AsyncWebSocket::printfAll_P(PGM_P formatP, ...) {
   va_list arg;
   va_start(arg, formatP);
-  size_t len = vsnprintf_P(nullptr, 0, formatP, arg);
+  size_t len;
+  std::unique_ptr<char[]> buffer = formatMessage(vsnprintf_P, len, formatP, arg);
   va_end(arg);
 
-  if (len == 0) {
-    return 0;
-  }
-
-  std::unique_ptr<char[]> buffer(new (std::nothrow) char[len + 1]);
-  if (!buffer) {
-    async_ws_log_e("Failed to allocate");
-    return 0;
-  }
-
-  va_start(arg, formatP);
-  len = vsnprintf_P(buffer.get(), len + 1, formatP, arg);
-  va_end(arg);
-
-  return textAll(buffer.get(), len) == DISCARDED ? 0 : len;
+  return buffer && textAll(buffer.get(), len) != DISCARDED ? len : 0;
 }
 #endif
 
