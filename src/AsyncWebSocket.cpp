@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -180,89 +181,226 @@ bool AsyncWebSocketMessageBuffer::reserve(size_t size) {
 /*
  * Async WebSocket Client
  */
+
+// What a client is: its connection, queues and parser.  The AsyncWebSocketClient copies of it
+// share it, and the connection's callbacks point here.
+class AsyncWebSocketClientState : public std::enable_shared_from_this<AsyncWebSocketClientState> {
+private:
+  friend class AsyncWebSocket;
+  friend class AsyncWebSocketClient;
+  AsyncClient *_client;  // owned: valid as long as this is
+  // Null once the disconnect is delivered, and the callbacks then do nothing: some transports go
+  // on calling a client that still exists.  Never rewriting the callbacks lets a disconnect be
+  // delivered on any task while the connection's own task is calling one.
+  std::atomic<AsyncWebSocket *> _server;
+  AsyncWebSocketClient *_facade{nullptr};  // the listed client, while listed
+  uint32_t _clientId;
+  std::atomic<AwsClientStatus> _status;  // written under _queue_lock; read under it only to act on the queues
+  void *_tempObject{nullptr};
+
+  uint32_t _lastMessageTime;
+  uint32_t _keepAlivePeriod;
+  mutable asyncsrv::mutex_type _queue_lock;
+  std::deque<AsyncWebSocketMessage> _controlQueue;
+  std::deque<AsyncWebSocketMessage> _messageQueue;
+  bool _closeWhenFull = false;
+
+  // A message is dequeued as soon as it's fully add()'ed to the TCP output
+  // buffer -- delivery is TCP's job from that point on, so there's no ack
+  // bookkeeping here. Only one frame is ever being built/added at a time,
+  // shared uniformly between control and data frames: deliberately one set
+  // of fields, not one per queue. All are zero/false when idle.
+  bool _sendingControl{false};  // while non-idle: is the in-flight frame from _controlQueue.front() (true) or _messageQueue.front() (false)?
+  size_t _sent{0};              // data messages only: payload bytes of _messageQueue.front() committed across already-completed frames
+  uint8_t _maskKey[4]{};        // meaningful only while non-idle and the target message is masked
+  size_t _framePayloadLen{0};   // payload length committed to the header of the in-flight frame
+  size_t _frameSent{0};         // bytes of (header+in-flight payload) committed so far for the in-flight frame; 0 when idle
+
+  // The following fields are used to parse incoming frames. They are reset when a frame is fully received.
+  AwsParseState _pstate;
+  AwsFrameInfo _pinfo;
+  std::unique_ptr<uint8_t[]> _pbuffer;  // Payload buffer for torn control frames
+
+  bool _queueControl(uint8_t opcode, const uint8_t *data = nullptr, size_t len = 0, bool mask = false);
+  bool _queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false);
+  // caller must hold _queue_lock via `lock`; _runQueue may unlock() it (e.g.
+  // before a close() that can synchronously deliver the disconnect) and never
+  // touch `this` again afterward -- callers must do the same once this returns.
+  void _runQueue(asyncsrv::unique_lock_type &lock);
+
+  // this function is called when a text message is received, in order to copy the buffer and place a null terminator at the end of the buffer for easier handling of text messages.
+  // Returns true on success, false on failure (e.g. memory allocation failure)
+  bool _handleDataEvent(uint8_t *data, size_t len, bool endOfPaquet);
+
+  // Internal function to handle a frame from the client.  Header information is stored in _pinfo.
+  bool _handleClientFrame(uint8_t *data, size_t datalen, bool last);
+
+  void _onAck(size_t len, uint32_t time);
+  void _onError(int8_t);
+  void _onPoll();
+  void _onTimeout(uint32_t time);
+  void _onDisconnect(AsyncWebSocket *server);
+  void _onData(void *pbuf, size_t plen);
+  // The server, or null once the disconnect is delivered
+  AsyncWebSocket *_serverNow() const {
+    return _server.load(std::memory_order_relaxed);
+  }
+  // For logs: the server's URL, or none once the disconnect is delivered
+  const char *_url() const;
+
+  // Closes the connection without reporting it, when the server is deleted first
+  void _detach();
+  // Drops all queued output, and the frame in flight.  Caller holds _queue_lock.
+  void _dropOutput();
+
+  bool queueIsFull() const;
+  size_t queueLen() const;
+  bool canSend() const;
+  void close(uint16_t code = 0, const char *message = nullptr);
+  bool ping(const uint8_t *data = nullptr, size_t len = 0);
+  IPAddress remoteIP() const;
+  uint16_t remotePort() const;
+
+public:
+  AsyncWebSocketClientState(AsyncClient *client, AsyncWebSocket *server);
+  ~AsyncWebSocketClientState();
+};
+
 const char *AWSC_PING_PAYLOAD = "ESPAsyncWebServer-PING";
 const size_t AWSC_PING_PAYLOAD_LEN = 22;
 
-AsyncWebSocketClient::AsyncWebSocketClient(AsyncClient *client, AsyncWebSocket *server)
-  : _client(client), _server(server), _clientId(_server->_getNextId()), _status(WS_CONNECTED), _lastMessageTime(millis()), _keepAlivePeriod(0),
-    _pstate(AwsParseState::Start), _tempObject(NULL) {
+AsyncWebSocketClientState::AsyncWebSocketClientState(AsyncClient *client, AsyncWebSocket *server)
+  : _client(client), _server(server), _clientId(server->_getNextId()), _status(WS_CONNECTED), _lastMessageTime(millis()), _keepAlivePeriod(0),
+    _pstate(AwsParseState::Start) {
 
+  // Each callback does nothing once the disconnect is delivered, and otherwise pins this, so that
+  // a disconnect delivered meanwhile, on any task, leaves it
   _client->setRxTimeout(0);
   _client->onError(
     [](void *r, AsyncClient *c, int8_t error) {
       (void)c;
-      ((AsyncWebSocketClient *)(r))->_onError(error);
+      AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
+      if (client->_serverNow()) {
+        client->shared_from_this()->_onError(error);
+      }
     },
     this
   );
   _client->onAck(
     [](void *r, AsyncClient *c, size_t len, uint32_t time) {
       (void)c;
-      ((AsyncWebSocketClient *)(r))->_onAck(len, time);
+      AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
+      if (client->_serverNow()) {
+        client->shared_from_this()->_onAck(len, time);
+      }
     },
     this
   );
   _client->onDisconnect(
     [](void *r, AsyncClient *c) {
-      ((AsyncWebSocketClient *)(r))->_onDisconnect();
-      delete c;
+      (void)c;
+      AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
+      if (AsyncWebSocket *server = client->_serverNow()) {
+        client->shared_from_this()->_onDisconnect(server);
+      }
     },
     this
   );
   _client->onTimeout(
     [](void *r, AsyncClient *c, uint32_t time) {
       (void)c;
-      ((AsyncWebSocketClient *)(r))->_onTimeout(time);
+      AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
+      if (client->_serverNow()) {
+        client->shared_from_this()->_onTimeout(time);
+      }
     },
     this
   );
   _client->onData(
     [](void *r, AsyncClient *c, void *buf, size_t len) {
       (void)c;
-      ((AsyncWebSocketClient *)(r))->_onData(buf, len);
+      AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
+      AsyncWebSocket *server = client->_serverNow();
+      if (!server) {
+        return;
+      }
+      const std::shared_ptr<AsyncWebSocketClientState> pin = client->shared_from_this();
+      server->_enter(client);
+      client->_onData(buf, len);
+      server->_leave(client);
     },
     this
   );
   _client->onPoll(
     [](void *r, AsyncClient *c) {
       (void)c;
-      ((AsyncWebSocketClient *)(r))->_onPoll();
+      AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
+      if (client->_serverNow()) {
+        client->shared_from_this()->_onPoll();
+      }
     },
     this
   );
   memset(&_pinfo, 0, sizeof(_pinfo));
 }
 
-AsyncWebSocketClient::~AsyncWebSocketClient() {
+AsyncWebSocketClientState::~AsyncWebSocketClientState() {
   {
     asyncsrv::lock_guard_type lock(_queue_lock);
-    _messageQueue.clear();
-    _controlQueue.clear();
+    _dropOutput();
   }
-  _server->_handleEvent(this, WS_EVT_DISCONNECT, NULL, NULL, 0);
+  // Deleting an open connection reports it, and nothing is listening any more
+  _client->onDisconnect(nullptr, nullptr);
+  // This can run inside the connection's own callback, when that callback holds the last handle:
+  // every transport lets a client be deleted there
+  delete _client;
 }
 
-void AsyncWebSocketClient::_onAck(size_t len, uint32_t time) {
+void AsyncWebSocketClientState::_dropOutput() {
+  _messageQueue.clear();
+  _controlQueue.clear();
+  _sendingControl = false;
+  _sent = 0;
+  _framePayloadLen = 0;
+  _frameSent = 0;
+}
+
+void AsyncWebSocketClientState::_detach() {
+  {
+    asyncsrv::lock_guard_type lock(_queue_lock);
+    _status.store(WS_DISCONNECTED, std::memory_order_relaxed);
+    _dropOutput();
+  }
+  // Its disconnect, if close() reports one, finds the client no longer listed
+#if defined(ESP8266) || defined(TARGET_RP2040) || defined(TARGET_RP2350) || defined(PICO_RP2040) || defined(PICO_RP2350)
+  _client->close(true);  // close() waits for a poll there
+#else
+  _client->close();
+#endif
+}
+
+const char *AsyncWebSocketClientState::_url() const {
+  const AsyncWebSocket *server = _serverNow();
+  return server ? server->url() : "";
+}
+
+void AsyncWebSocketClientState::_onAck(size_t len, uint32_t time) {
   (void)time;
   _lastMessageTime = millis();
 
   asyncsrv::unique_lock_type lock(_queue_lock);
 
-  async_ws_log_v("[%s][%" PRIu32 "] ACK(%u)", _server->url(), _clientId, len);
+  async_ws_log_v("[%s][%" PRIu32 "] ACK(%u)", _url(), _clientId, len);
 
   // Messages are dequeued as soon as they're fully add()'ed, not on ack --
   // an ack only ever matters here as a sign that space() may have grown.
   _runQueue(lock);
 }
 
-void AsyncWebSocketClient::_onPoll() {
+void AsyncWebSocketClientState::_onPoll() {
   asyncsrv::unique_lock_type lock(_queue_lock);
 
-  if (!_client) {
-    return;
-  }
-
-  if (_client && _client->canSend() && (!_controlQueue.empty() || !_messageQueue.empty())) {
+  if (_client->canSend() && (!_controlQueue.empty() || !_messageQueue.empty())) {
     _runQueue(lock);
   } else if (_keepAlivePeriod > 0 && (millis() - _lastMessageTime) >= _keepAlivePeriod && (_controlQueue.empty() && _messageQueue.empty())) {
     lock.unlock();
@@ -270,12 +408,8 @@ void AsyncWebSocketClient::_onPoll() {
   }
 }
 
-void AsyncWebSocketClient::_runQueue(asyncsrv::unique_lock_type &lock) {
+void AsyncWebSocketClientState::_runQueue(asyncsrv::unique_lock_type &lock) {
   // all calls to this method MUST be protected by a mutex lock, passed in as `lock`
-  if (!_client) {
-    return;
-  }
-
   bool needs_send = false;
   while (true) {
     if (_frameSent == 0) {
@@ -317,17 +451,16 @@ void AsyncWebSocketClient::_runQueue(asyncsrv::unique_lock_type &lock) {
       payload += _sent;
     }
 
+    const size_t frameLen = webSocketFrameHeaderLen(_framePayloadLen, target.mask()) + _framePayloadLen;
+    async_ws_log_v("[%s][%" PRIu32 "][%" PRIu8 "] SEND ctrl:%d %u/%u", _url(), _clientId, frameOpcode, _sendingControl, _frameSent, frameLen);
+
+    // Nothing after this may touch target unless something was added: a transport
+    // that closes on a failed add (ESPAsyncTCP with SSL) reports the disconnect inside it, which
+    // drops the queues.
     const size_t added = webSocketAddFrame(_client, final, frameOpcode, target.mask(), _maskKey, payload, _framePayloadLen, _frameSent);
-
-    async_ws_log_v(
-      "[%s][%" PRIu32 "][%" PRIu8 "] SEND ctrl:%d %u/%u added %u", _server->url(), _clientId, frameOpcode, _sendingControl, _frameSent,
-      webSocketFrameHeaderLen(_framePayloadLen, target.mask()) + _framePayloadLen, added
-    );
-
     _frameSent += added;
     needs_send |= (added > 0);
 
-    const size_t frameLen = webSocketFrameHeaderLen(_framePayloadLen, target.mask()) + _framePayloadLen;
     if (_frameSent < frameLen) {
       break;  // stalled; resume on the next trigger
     }
@@ -340,19 +473,17 @@ void AsyncWebSocketClient::_runQueue(asyncsrv::unique_lock_type &lock) {
     if (_sendingControl) {
       const uint8_t opcode = target.opcode();
       _controlQueue.pop_front();
-      if (opcode == WS_DISCONNECT && _status == WS_DISCONNECTING) {
-        _status = WS_DISCONNECTED;
-        async_ws_log_v("[%s][%" PRIu32 "] DISCONNECT SENT", _server->url(), _clientId);
-        // Capture _client before unlocking: close() may synchronously run
-        // _onDisconnect() -> AsyncWebSocket::_handleDisconnect() -> list::erase(),
-        // destroying *this -- nothing after unlock() may touch any member.
+      if (opcode == WS_DISCONNECT && _status.load(std::memory_order_relaxed) == WS_DISCONNECTING) {
+        async_ws_log_v("[%s][%" PRIu32 "] DISCONNECT SENT", _url(), _clientId);
+        // Unlock before closing: close() can report the disconnect at once, which takes
+        // _ws_clients_lock before _queue_lock, and can free this state, _queue_lock included,
+        // with its last handle -- nothing after close() may touch any member.
         // close() itself (not abort()) hands the pcb to lwIP's graceful
         // close, which flushes/retransmits already-add()'ed data (this
         // close frame included) independent of our lifetime from here on.
-        AsyncClient *c = _client;
         lock.unlock();
-        c->send();  // Needed on some backends (e.g. SSL) to flush the close frame out before closing
-        c->close();
+        _client->send();  // Needed on some backends (e.g. SSL) to flush the close frame out before closing
+        _client->close();
         return;
       }
     } else {
@@ -369,25 +500,26 @@ void AsyncWebSocketClient::_runQueue(asyncsrv::unique_lock_type &lock) {
   }
 }
 
-bool AsyncWebSocketClient::queueIsFull() const {
+bool AsyncWebSocketClientState::queueIsFull() const {
   asyncsrv::lock_guard_type lock(_queue_lock);
-  return (_messageQueue.size() >= WS_MAX_QUEUED_MESSAGES) || (_status != WS_CONNECTED);
+  return (_messageQueue.size() >= WS_MAX_QUEUED_MESSAGES) || (_status.load(std::memory_order_relaxed) != WS_CONNECTED);
 }
 
-size_t AsyncWebSocketClient::queueLen() const {
+size_t AsyncWebSocketClientState::queueLen() const {
   asyncsrv::lock_guard_type lock(_queue_lock);
   return _messageQueue.size();
 }
 
-bool AsyncWebSocketClient::canSend() const {
+bool AsyncWebSocketClientState::canSend() const {
   asyncsrv::lock_guard_type lock(_queue_lock);
   return _messageQueue.size() < WS_MAX_QUEUED_MESSAGES;
 }
 
-bool AsyncWebSocketClient::_queueControl(uint8_t opcode, const uint8_t *data, size_t len, bool mask) {
+bool AsyncWebSocketClientState::_queueControl(uint8_t opcode, const uint8_t *data, size_t len, bool mask) {
   asyncsrv::unique_lock_type lock(_queue_lock);
 
-  if (!_client) {
+  // Only a Close frame may follow the decision to close, and nothing may follow it
+  if (_status.load(std::memory_order_relaxed) != (opcode == WS_DISCONNECT ? WS_DISCONNECTING : WS_CONNECTED)) {
     return false;
   }
 
@@ -398,61 +530,58 @@ bool AsyncWebSocketClient::_queueControl(uint8_t opcode, const uint8_t *data, si
   }
   AsyncWebSocketSharedBuffer buffer = len ? makeSharedBuffer(data, len) : AsyncWebSocketSharedBuffer{};
   _controlQueue.emplace_back(buffer, opcode, len && mask);
-  async_ws_log_v("[%s][%" PRIu32 "] QUEUE CTRL (%u) << %" PRIu8, _server->url(), _clientId, _controlQueue.size(), opcode);
+  async_ws_log_v("[%s][%" PRIu32 "] QUEUE CTRL (%u) << %" PRIu8, _url(), _clientId, _controlQueue.size(), opcode);
 
-  if (_client && _client->canSend()) {
+  if (_client->canSend()) {
     _runQueue(lock);
   }
 
   return true;
 }
 
-bool AsyncWebSocketClient::_queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode, bool mask) {
+bool AsyncWebSocketClientState::_queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode, bool mask) {
   asyncsrv::unique_lock_type lock(_queue_lock);
 
-  if (!_client || !buffer || buffer->empty() || _status != WS_CONNECTED) {
+  if (!buffer || buffer->empty() || _status.load(std::memory_order_relaxed) != WS_CONNECTED) {
     return false;
   }
 
   if (_messageQueue.size() >= WS_MAX_QUEUED_MESSAGES) {
     if (_closeWhenFull) {
-      _status = WS_DISCONNECTED;
+      _status.store(WS_DISCONNECTING, std::memory_order_relaxed);
 
-      async_ws_log_w("[%s][%" PRIu32 "] Too many messages queued: closing connection", _server->url(), _clientId);
+      async_ws_log_w("[%s][%" PRIu32 "] Too many messages queued: closing connection", _url(), _clientId);
 
-      // Capture _client before unlocking: _client->close() triggers the _onDisconnect() --> _handleDisconnect() --> ~AsyncWebSocketClient() chain,
-      // so we must not access any member after unlock.
-      AsyncClient *c = _client;
-      if (c) {
-        lock.unlock();
-        c->close();
-      }
+      // Unlock before closing, as in _runQueue(); nothing after close() may touch any member
+      lock.unlock();
+      _client->close();
 
     } else {
-      async_ws_log_w("[%s][%" PRIu32 "] Too many messages queued: discarding new message", _server->url(), _clientId);
+      async_ws_log_w("[%s][%" PRIu32 "] Too many messages queued: discarding new message", _url(), _clientId);
     }
 
     return false;
   }
 
   _messageQueue.emplace_back(buffer, opcode, mask);
-  async_ws_log_v("[%s][%" PRIu32 "] QUEUE MSG (%u/%u) << %" PRIu8, _server->url(), _clientId, _messageQueue.size(), WS_MAX_QUEUED_MESSAGES, opcode);
+  async_ws_log_v("[%s][%" PRIu32 "] QUEUE MSG (%u/%u) << %" PRIu8, _url(), _clientId, _messageQueue.size(), WS_MAX_QUEUED_MESSAGES, opcode);
 
-  if (_client && _client->canSend()) {
+  if (_client->canSend()) {
     _runQueue(lock);
   }
 
   return true;
 }
 
-void AsyncWebSocketClient::close(uint16_t code, const char *message) {
-  if (_status != WS_CONNECTED) {
-    return;
+void AsyncWebSocketClientState::close(uint16_t code, const char *message) {
+  {
+    asyncsrv::lock_guard_type lock(_queue_lock);
+    if (_status.load(std::memory_order_relaxed) != WS_CONNECTED) {
+      return;
+    }
+    _status.store(WS_DISCONNECTING, std::memory_order_relaxed);
+    async_ws_log_w("[%s][%" PRIu32 "] CLOSE", _url(), _clientId);
   }
-
-  async_ws_log_w("[%s][%" PRIu32 "] CLOSE", _server->url(), _clientId);
-
-  _status = WS_DISCONNECTING;
 
   if (code) {
     uint8_t packetLen = 2;
@@ -475,61 +604,39 @@ void AsyncWebSocketClient::close(uint16_t code, const char *message) {
       return;
     } else {
       async_ws_log_e("Failed to allocate");
-      // Reads _client, then dereference it without any lock.
-      // A concurrent _onDisconnect could null + delete the client between the check and the use.
-      // Local capture ensures the pointer is read exactly once, eliminating the null-dereference.
-      // (TOCTOU)
-      AsyncClient *c = _client;
-      if (c) {
-        c->abort();
-      }
+      _client->abort();
       return;
     }
   }
   _queueControl(WS_DISCONNECT);
 }
 
-bool AsyncWebSocketClient::ping(const uint8_t *data, size_t len) {
-  return _status == WS_CONNECTED && _queueControl(WS_PING, data, len);
+bool AsyncWebSocketClientState::ping(const uint8_t *data, size_t len) {
+  return _queueControl(WS_PING, data, len);
 }
 
-void AsyncWebSocketClient::_onError(int8_t err) {
-  async_ws_log_v("[%s][%" PRIu32 "] ERROR %" PRIi8, _server->url(), _clientId, static_cast<int8_t>(err));
+void AsyncWebSocketClientState::_onError(int8_t err) {
+  async_ws_log_v("[%s][%" PRIu32 "] ERROR %" PRIi8, _url(), _clientId, static_cast<int8_t>(err));
 }
 
-void AsyncWebSocketClient::_onTimeout(uint32_t time) {
-  // Reads _client, then dereference it without any lock.
-  // A concurrent _onDisconnect could null + delete the client between the check and the use.
-  // Local capture ensures the pointer is read exactly once, eliminating the null-dereference.
-  // (TOCTOU)
-  AsyncClient *c = _client;
-  if (!c) {
-    return;
-  }
-  async_ws_log_v("[%s][%" PRIu32 "] TIMEOUT %" PRIu32, _server->url(), _clientId, time);
-  c->close();
+void AsyncWebSocketClientState::_onTimeout(uint32_t time) {
+  async_ws_log_v("[%s][%" PRIu32 "] TIMEOUT %" PRIu32, _url(), _clientId, time);
+  _client->close();
 }
 
-void AsyncWebSocketClient::_onDisconnect() {
-  async_ws_log_v("[%s][%" PRIu32 "] DISCONNECT", _server->url(), _clientId);
-  _status = WS_DISCONNECTED;
-  {
-    // Every queue method (_queueControl, _queueMessage, _runQueue, _onPoll, _onAck) reads _client while holding _queue_lock.
-    // For those guarded reads to be meaningful, the write must also be synchronized. This doesn't change _queue_lock's purpose — it still guards queue integrity — but ensures the "is client alive?" checks that protect queue operations see a consistent value.
-    asyncsrv::lock_guard_type lock(_queue_lock);
-    _client = nullptr;
-  }
-  _server->_handleDisconnect(this);
+void AsyncWebSocketClientState::_onDisconnect(AsyncWebSocket *server) {
+  async_ws_log_v("[%s][%" PRIu32 "] DISCONNECT", server->url(), _clientId);
+  server->_handleDisconnect(this);
 }
 
-void AsyncWebSocketClient::_onData(void *pbuf, size_t plen) {
+void AsyncWebSocketClientState::_onData(void *pbuf, size_t plen) {
   _lastMessageTime = millis();
   uint8_t *data = (uint8_t *)pbuf;
 
   while (plen > 0) {
     async_ws_log_v(
-      "[%s][%" PRIu32 "] DATA plen: %" PRIu32 ", _pstate: %" PRIu8 ", _status: %" PRIu8, _server->url(), _clientId, static_cast<uint32_t>(plen),
-      static_cast<uint8_t>(_pstate), static_cast<uint8_t>(_status)
+      "[%s][%" PRIu32 "] DATA plen: %" PRIu32 ", _pstate: %" PRIu8 ", _status: %" PRIu8, _url(), _clientId, static_cast<uint32_t>(plen),
+      static_cast<uint8_t>(_pstate), static_cast<uint8_t>(_status.load(std::memory_order_relaxed))
     );
 
     bool consume_byte = true;
@@ -549,7 +656,7 @@ void AsyncWebSocketClient::_onData(void *pbuf, size_t plen) {
         // Validate length for control frames (must be <= 125)
         if ((_pinfo.opcode & 0x08) != 0 && _pinfo.len > 125) {
           async_ws_log_v(
-            "[%s][%" PRIu32 "] DATA control frame length error: opcode: %" PRIu8 ", len: %" PRIu64 "\n", _server->url(), _clientId, _pinfo.opcode, _pinfo.len
+            "[%s][%" PRIu32 "] DATA control frame length error: opcode: %" PRIu8 ", len: %" PRIu64 "\n", _url(), _clientId, _pinfo.opcode, _pinfo.len
           );
           _pstate = AwsParseState::Error;
           close(WS_CLOSE_PROTOCOL_ERROR, nullptr);  // Send disconnect message with protocol error code
@@ -631,12 +738,12 @@ void AsyncWebSocketClient::_onData(void *pbuf, size_t plen) {
       case AwsParseState::Payload:
       {
         async_ws_log_v(
-          "[%s][%" PRIu32 "] DATA _pinfo: index: %" PRIu64 ", final: %" PRIu8 ", opcode: %" PRIu8 ", masked: %" PRIu8 ", len: %" PRIu64, _server->url(),
-          _clientId, _pinfo.index, _pinfo.final, _pinfo.opcode, _pinfo.masked, _pinfo.len
+          "[%s][%" PRIu32 "] DATA _pinfo: index: %" PRIu64 ", final: %" PRIu8 ", opcode: %" PRIu8 ", masked: %" PRIu8 ", len: %" PRIu64, _url(), _clientId,
+          _pinfo.index, _pinfo.final, _pinfo.opcode, _pinfo.masked, _pinfo.len
         );
         const size_t datalen = static_cast<size_t>(std::min<uint64_t>(_pinfo.len - _pinfo.index, plen));
         if (!_handleClientFrame(data, datalen, datalen == plen)) {  // datalen == plen means that we are processing the last part of the current TCP packet
-          return;                                                   // client is now destroyed, so we must return immediately to avoid accessing any member
+          return;                                                   // closing: nothing further is processed
         }
         consume_byte = false;
         data += datalen;
@@ -648,7 +755,7 @@ void AsyncWebSocketClient::_onData(void *pbuf, size_t plen) {
       }
 
       case AwsParseState::Error:
-        async_ws_log_v("[%s][%" PRIu32 "] DATA error state, ignoring data len: %" PRIu32, _server->url(), _clientId, static_cast<uint32_t>(plen));
+        async_ws_log_v("[%s][%" PRIu32 "] DATA error state, ignoring data len: %" PRIu32, _url(), _clientId, static_cast<uint32_t>(plen));
         return;  // ignore any further data
     }  // end switch over _pstate
 
@@ -662,7 +769,7 @@ void AsyncWebSocketClient::_onData(void *pbuf, size_t plen) {
   // data completely consumed
   if ((_pinfo.opcode == WS_DISCONNECT) && (_pstate == AwsParseState::Mask_0) && (_pinfo.len == 0)) {
     // Safari close frame edge case: masked bit set but no mask data
-    async_ws_log_v("[%s][%" PRIu32 "] DATA close frame with incomplete mask, treating as unmasked", _server->url(), _clientId);
+    async_ws_log_v("[%s][%" PRIu32 "] DATA close frame with incomplete mask, treating as unmasked", _url(), _clientId);
     _pinfo.masked = 0;
     _pstate = AwsParseState::Payload;
   }
@@ -676,7 +783,7 @@ void AsyncWebSocketClient::_onData(void *pbuf, size_t plen) {
   }
 }
 
-bool AsyncWebSocketClient::_handleClientFrame(uint8_t *data, size_t datalen, bool last) {
+bool AsyncWebSocketClientState::_handleClientFrame(uint8_t *data, size_t datalen, bool last) {
   // Process a frame from the client.  Header information is stored in _pinfo.
   // Returns true on successful handling, false on error.
 
@@ -698,7 +805,7 @@ bool AsyncWebSocketClient::_handleClientFrame(uint8_t *data, size_t datalen, boo
     if (datalen > 0) {
       if (_pinfo.opcode < WS_DISCONNECT) {  // continuation or text/binary frame
         async_ws_log_v(
-          "[%s][%" PRIu32 "] DATA processing next fragment of %s frame %" PRIu32 ", index: %" PRIu64 ", len: %" PRIu32 "", _server->url(), _clientId,
+          "[%s][%" PRIu32 "] DATA processing next fragment of %s frame %" PRIu32 ", index: %" PRIu64 ", len: %" PRIu32 "", _url(), _clientId,
           (_pinfo.message_opcode == WS_TEXT) ? "text" : "binary", _pinfo.num, _pinfo.index, (uint32_t)datalen
         );
         if (!_handleDataEvent(data, datalen, last)) {
@@ -709,7 +816,7 @@ bool AsyncWebSocketClient::_handleClientFrame(uint8_t *data, size_t datalen, boo
         if (!_pbuffer) {
           uint8_t *pbuf = new (std::nothrow) uint8_t[(size_t)_pinfo.len];  // cast is safe because _pinfo.len is guaranteed to be <= 125 for control frames
           if (!pbuf) {
-            async_ws_log_e("[%s][%" PRIu32 "] DATA failed to allocate buffer for control frame", _server->url(), _clientId);
+            async_ws_log_e("[%s][%" PRIu32 "] DATA failed to allocate buffer for control frame", _url(), _clientId);
             _pstate = AwsParseState::Error;
             close(WS_CLOSE_INTERNAL_ERROR, nullptr);  // Close the connection with a protocol error code
             return false;
@@ -723,7 +830,7 @@ bool AsyncWebSocketClient::_handleClientFrame(uint8_t *data, size_t datalen, boo
   } else if ((datalen + _pinfo.index) == _pinfo.len) {  // this is the last fragment for this frame
     if (_pinfo.opcode < WS_DISCONNECT) {                // continuation or text/binary frame
       async_ws_log_v(
-        "[%s][%" PRIu32 "] DATA processing final fragment of %s frame %" PRIu32 ", index: %" PRIu64 ", len: %" PRIu32 "", _server->url(), _clientId,
+        "[%s][%" PRIu32 "] DATA processing final fragment of %s frame %" PRIu32 ", index: %" PRIu64 ", len: %" PRIu32 "", _url(), _clientId,
         (_pinfo.message_opcode == WS_TEXT) ? "text" : "binary", _pinfo.num, _pinfo.index, (uint32_t)datalen
       );
 
@@ -740,43 +847,46 @@ bool AsyncWebSocketClient::_handleClientFrame(uint8_t *data, size_t datalen, boo
       }
 
       if (_pinfo.opcode == WS_DISCONNECT) {
-        async_ws_log_v("[%s][%" PRIu32 "] DATA WS_DISCONNECT", _server->url(), _clientId);
+        async_ws_log_v("[%s][%" PRIu32 "] DATA WS_DISCONNECT", _url(), _clientId);
 
-        // Pass up the close frame error information
-        if (datalen >= 2) {
-          uint16_t reasonCode = (uint16_t)(data[0] << 8) + data[1];
-          char *reasonString = (char *)(data + 2);
-          if (reasonCode > WS_CLOSE_GOING_AWAY) {
-            _server->_handleEvent(this, WS_EVT_ERROR, (void *)&reasonCode, (uint8_t *)reasonString, strnlen(reasonString, datalen - 2));
+        _pstate = AwsParseState::Error;  // terminal state: ignore any further data before the disconnect completes
+        // Already closing, the connection's close is arranged; else ours answers
+        bool answer;
+        {
+          asyncsrv::lock_guard_type lock(_queue_lock);
+          answer = _status.load(std::memory_order_relaxed) == WS_CONNECTED;
+          if (answer) {
+            _status.store(WS_DISCONNECTING, std::memory_order_relaxed);
           }
         }
-        if (_status == WS_DISCONNECTING) {
-          _status = WS_DISCONNECTED;
-          _pstate = AwsParseState::Error;  // terminal state: ignore any further data before the disconnect completes
-          if (_client) {
-            _client->close();
-          }
-          return false;  // our object is now destroyed, so we must return immediately to avoid accessing any member
-        } else {
-          _status = WS_DISCONNECTING;
-          _pstate = AwsParseState::Error;  // terminal state: ignore any further data before the disconnect completes
-          if (_client) {
-            _client->ackLater();
-          }
+        if (answer) {
+          _client->ackLater();
           _queueControl(WS_DISCONNECT, data, datalen);
-          return false;  // our object *may* be destroyed; we can no longer process any further data.
+          // Pass up the close frame error information, after the answer so that a close() from the
+          // handler cannot replace it
+          if (datalen >= 2) {
+            uint16_t reasonCode = (uint16_t)(data[0] << 8) + data[1];
+            char *reasonString = (char *)(data + 2);
+            if (reasonCode > WS_CLOSE_GOING_AWAY) {
+              _serverNow()->_handleEvent(_facade, WS_EVT_ERROR, (void *)&reasonCode, (uint8_t *)reasonString, strnlen(reasonString, datalen - 2));
+            }
+          }
         }
+        return false;  // closing: nothing further is processed
       } else if (_pinfo.opcode == WS_PING) {
-        async_ws_log_v("[%s][%" PRIu32 "] DATA PING", _server->url(), _clientId);
-        _server->_handleEvent(this, WS_EVT_PING, NULL, NULL, 0);
+        async_ws_log_v("[%s][%" PRIu32 "] DATA PING", _url(), _clientId);
+        if (_status.load(std::memory_order_relaxed) == WS_CONNECTED) {
+          _serverNow()->_handleEvent(_facade, WS_EVT_PING, NULL, NULL, 0);
+        }
         _queueControl(WS_PONG, data, datalen);
       } else if (_pinfo.opcode == WS_PONG) {
-        async_ws_log_v("[%s][%" PRIu32 "] DATA PONG", _server->url(), _clientId);
-        if (datalen != AWSC_PING_PAYLOAD_LEN || memcmp(AWSC_PING_PAYLOAD, data, AWSC_PING_PAYLOAD_LEN) != 0) {
-          _server->_handleEvent(this, WS_EVT_PONG, NULL, data, datalen);
+        async_ws_log_v("[%s][%" PRIu32 "] DATA PONG", _url(), _clientId);
+        if ((datalen != AWSC_PING_PAYLOAD_LEN || memcmp(AWSC_PING_PAYLOAD, data, AWSC_PING_PAYLOAD_LEN) != 0)
+            && _status.load(std::memory_order_relaxed) == WS_CONNECTED) {
+          _serverNow()->_handleEvent(_facade, WS_EVT_PONG, NULL, data, datalen);
         }
       } else {
-        async_ws_log_v("[%s][%" PRIu32 "] DATA unknown control frame: %" PRIu8, _server->url(), _clientId, _pinfo.opcode);
+        async_ws_log_v("[%s][%" PRIu32 "] DATA unknown control frame: %" PRIu8, _url(), _clientId, _pinfo.opcode);
         _pstate = AwsParseState::Error;
         close(WS_CLOSE_PROTOCOL_ERROR, nullptr);  // Close the connection with a protocol error code
         return false;
@@ -787,7 +897,7 @@ bool AsyncWebSocketClient::_handleClientFrame(uint8_t *data, size_t datalen, boo
   } else {
     // unexpected frame protocol error - how is this possible?
     async_ws_log_v(
-      "[%s][%" PRIu32 "] DATA frame error: len: %u, index: %" PRIu64 ", total: %" PRIu64 "\n", _server->url(), _clientId, datalen, _pinfo.index, _pinfo.len
+      "[%s][%" PRIu32 "] DATA frame error: len: %u, index: %" PRIu64 ", total: %" PRIu64 "\n", _url(), _clientId, datalen, _pinfo.index, _pinfo.len
     );
 
     _pstate = AwsParseState::Error;
@@ -800,7 +910,7 @@ bool AsyncWebSocketClient::_handleClientFrame(uint8_t *data, size_t datalen, boo
   return true;
 }
 
-bool AsyncWebSocketClient::_handleDataEvent(uint8_t *data, size_t len, bool endOfPaquet) {
+bool AsyncWebSocketClientState::_handleDataEvent(uint8_t *data, size_t len, bool endOfPaquet) {
   // ------------------------------------------------------------
   // Issue 384: https://github.com/ESP32Async/ESPAsyncWebServer/issues/384
   // Discussion: https://github.com/ESP32Async/ESPAsyncWebServer/pull/383#discussion_r2760425739
@@ -822,31 +932,118 @@ bool AsyncWebSocketClient::_handleDataEvent(uint8_t *data, size_t len, bool endO
   // - endOfPaquet: is true when datalen == plen. plen is the remaining bytes in the current TCP packet, so if datalen == plen, it means that we are processing the last part of the current TCP packet.
   // In that case, we have to copy since we cannot backup/restore the byte after the data buffer.
   // Otherwise we can backup the byte and restore since we know that the byte after is owned by the current TCP packet (same pointer).
+  if (_status.load(std::memory_order_relaxed) != WS_CONNECTED) {
+    return true;  // after close(), the disconnect is the only event
+  }
   if (_pinfo.message_opcode == WS_TEXT) {
     if (endOfPaquet) {
       std::unique_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[len + 1]());
       if (copy) {
         memcpy(copy.get(), data, len);
         copy[len] = 0;
-        _server->_handleEvent(this, WS_EVT_DATA, (void *)&_pinfo, copy.get(), len);
+        _serverNow()->_handleEvent(_facade, WS_EVT_DATA, (void *)&_pinfo, copy.get(), len);
       } else {
         async_ws_log_e("Failed to allocate");
-        AsyncClient *c = _client;
-        if (c) {
-          c->abort();
-        }
+        _client->abort();
         return false;  // failure!
       }
     } else {
       uint8_t backup = data[len];
       data[len] = 0;
-      _server->_handleEvent(this, WS_EVT_DATA, (void *)&_pinfo, data, len);
+      _serverNow()->_handleEvent(_facade, WS_EVT_DATA, (void *)&_pinfo, data, len);
       data[len] = backup;
     }
   } else {
-    _server->_handleEvent(this, WS_EVT_DATA, (void *)&_pinfo, data, len);
+    _serverNow()->_handleEvent(_facade, WS_EVT_DATA, (void *)&_pinfo, data, len);
   }
   return true;
+}
+
+/*
+ * Async WebSocket Client, as the user sees it
+ */
+
+AsyncWebSocketClient::AsyncWebSocketClient(Key, std::shared_ptr<AsyncWebSocketClientState> state)
+  : _state(std::move(state)), _tempObject(_state->_tempObject) {}
+
+uint32_t AsyncWebSocketClient::id() const {
+  return _state->_clientId;
+}
+
+AwsClientStatus AsyncWebSocketClient::status() const {
+  return _state->_status.load(std::memory_order_relaxed);
+}
+
+AsyncClient *AsyncWebSocketClient::client() {
+  return _state->_client;
+}
+
+const AsyncClient *AsyncWebSocketClient::client() const {
+  return _state->_client;
+}
+
+AsyncWebSocket *AsyncWebSocketClient::server() {
+  return _state->_serverNow();
+}
+
+const AsyncWebSocket *AsyncWebSocketClient::server() const {
+  return _state->_serverNow();
+}
+
+AwsFrameInfo const &AsyncWebSocketClient::pinfo() const {
+  return _state->_pinfo;
+}
+
+void AsyncWebSocketClient::setCloseClientOnQueueFull(bool close) {
+  _state->_closeWhenFull = close;
+}
+
+bool AsyncWebSocketClient::willCloseClientOnQueueFull() const {
+  return _state->_closeWhenFull;
+}
+
+IPAddress AsyncWebSocketClient::remoteIP() const {
+  return _state->remoteIP();
+}
+
+uint16_t AsyncWebSocketClient::remotePort() const {
+  return _state->remotePort();
+}
+
+bool AsyncWebSocketClient::shouldBeDeleted() const {
+  return _state->_status.load(std::memory_order_relaxed) == WS_DISCONNECTED;
+}
+
+void AsyncWebSocketClient::close(uint16_t code, const char *message) {
+  _state->close(code, message);
+}
+
+bool AsyncWebSocketClient::ping(const uint8_t *data, size_t len) {
+  return _state->ping(data, len);
+}
+
+void AsyncWebSocketClient::keepAlivePeriod(uint16_t seconds) {
+  _state->_keepAlivePeriod = seconds * 1000;
+}
+
+uint16_t AsyncWebSocketClient::keepAlivePeriod() {
+  return (uint16_t)(_state->_keepAlivePeriod / 1000);
+}
+
+bool AsyncWebSocketClient::message(AsyncWebSocketSharedBuffer buffer, uint8_t opcode, bool mask) {
+  return _state->_queueMessage(buffer, opcode, mask);
+}
+
+bool AsyncWebSocketClient::queueIsFull() const {
+  return _state->queueIsFull();
+}
+
+size_t AsyncWebSocketClient::queueLen() const {
+  return _state->queueLen();
+}
+
+bool AsyncWebSocketClient::canSend() const {
+  return _state->canSend();
 }
 
 size_t AsyncWebSocketClient::printf(const char *format, ...) {
@@ -907,7 +1104,7 @@ bool AsyncWebSocketClient::text(AsyncWebSocketMessageBuffer *buffer) {
 }
 
 bool AsyncWebSocketClient::text(AsyncWebSocketSharedBuffer buffer) {
-  return _queueMessage(buffer);
+  return _state->_queueMessage(buffer);
 }
 
 bool AsyncWebSocketClient::text(const uint8_t *message, size_t len) {
@@ -960,7 +1157,7 @@ bool AsyncWebSocketClient::binary(AsyncWebSocketMessageBuffer *buffer) {
 }
 
 bool AsyncWebSocketClient::binary(AsyncWebSocketSharedBuffer buffer) {
-  return _queueMessage(buffer, WS_BINARY);
+  return _state->_queueMessage(buffer, WS_BINARY);
 }
 
 bool AsyncWebSocketClient::binary(const uint8_t *message, size_t len) {
@@ -993,33 +1190,36 @@ bool AsyncWebSocketClient::binary(const __FlashStringHelper *data, size_t len) {
 }
 #endif
 
-IPAddress AsyncWebSocketClient::remoteIP() const {
-  // Reads _client, then dereference it without any lock.
-  // A concurrent _onDisconnect could null + delete the client between the check and the use.
-  // Local capture ensures the pointer is read exactly once, eliminating the null-dereference.
-  // (TOCTOU)
-  AsyncClient *c = _client;
-  if (!c) {
-    return IPAddress((uint32_t)0U);
-  }
-  return c->remoteIP();
+IPAddress AsyncWebSocketClientState::remoteIP() const {
+  return _client->remoteIP();
 }
 
-uint16_t AsyncWebSocketClient::remotePort() const {
-  // Reads _client, then dereference it without any lock.
-  // A concurrent _onDisconnect could null + delete the client between the check and the use.
-  // Local capture ensures the pointer is read exactly once, eliminating the null-dereference.
-  // (TOCTOU)
-  AsyncClient *c = _client;
-  if (!c) {
-    return 0;
-  }
-  return c->remotePort();
+uint16_t AsyncWebSocketClientState::remotePort() const {
+  return _client->remotePort();
 }
 
 /*
  * Async Web Socket - Each separate socket location
  */
+
+AsyncWebSocket::~AsyncWebSocket() {
+  // While the event handler is still here to hear the disconnects
+  closeAll(WS_CLOSE_GOING_AWAY);
+  // Those whose disconnect is not yet reported
+  while (true) {
+    std::list<AsyncWebSocketClient> gone;
+    {
+      asyncsrv::lock_guard_type lock(_ws_clients_lock);
+      if (_clients.empty()) {
+        return;
+      }
+      gone.splice(gone.end(), _clients, _clients.begin());
+    }
+    AsyncWebSocketClientState *client = gone.front()._state.get();
+    client->_detach();
+    _report(client, gone);
+  }
+}
 
 void AsyncWebSocket::_handleEvent(AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
   if (_eventHandler != NULL) {
@@ -1028,26 +1228,120 @@ void AsyncWebSocket::_handleEvent(AsyncWebSocketClient *client, AwsEventType typ
 }
 
 AsyncWebSocketClient *AsyncWebSocket::_newClient(AsyncWebServerRequest *request) {
-  asyncsrv::lock_guard_type lock(_ws_clients_lock);
   // Hold the request in scope for the user callback to inspect
   std::shared_ptr<AsyncWebServerRequest> req_lock = request->shared_from_this();
-  // Adopt the client object from the request
-  _clients.emplace_back(request->clientRelease(), this);
-  // we've just detached AsyncTCP client from AsyncWebServerRequest
-  _handleEvent(&_clients.back(), WS_EVT_CONNECT, request, NULL, 0);
+  // Adopt the connection from the request.  Owned here until the state owns it, so that a throw
+  // leaves nothing behind; the state then owns it, and is not listed until it can be.
+  std::unique_ptr<AsyncClient> connection(request->clientRelease());
+  std::shared_ptr<AsyncWebSocketClientState> state = std::make_shared<AsyncWebSocketClientState>(connection.get(), this);
+  connection.release();
+  AsyncWebSocketClient *facade;
+  AsyncWebSocketClientState *client = state.get();
+  {
+    asyncsrv::lock_guard_type lock(_ws_clients_lock);
+    _clients.emplace_back(AsyncWebSocketClient::Key(), std::move(state));
+    facade = &_clients.back();
+    client->_facade = facade;
+    // In service before another task can see it listed, and close it
+    _inService = client;
+  }
+  _handleEvent(facade, WS_EVT_CONNECT, request, NULL, 0);
   // req_lock releases the request object at the end of this function scope
-  return &_clients.back();
+  return _leave(client) ? nullptr : facade;
 }
 
-void AsyncWebSocket::_handleDisconnect(AsyncWebSocketClient *client) {
+void AsyncWebSocket::_enter(AsyncWebSocketClientState *client) {
   asyncsrv::lock_guard_type lock(_ws_clients_lock);
-  const auto client_id = client->id();
-  const auto iter = std::find_if(std::begin(_clients), std::end(_clients), [client_id](const AsyncWebSocketClient &c) {
-    return c.id() == client_id;
-  });
-  if (iter != std::end(_clients)) {
-    _clients.erase(iter);
+  _inService = client;
+}
+
+bool AsyncWebSocket::_leave(AsyncWebSocketClientState *client) {
+  std::list<AsyncWebSocketClient> gone;
+  {
+    asyncsrv::lock_guard_type lock(_ws_clients_lock);
+    _inService = nullptr;
+    // No need for _queue_lock: only _handleDisconnect() makes a listed client WS_DISCONNECTED,
+    // under _ws_clients_lock, and the other writes leave this test's answer unchanged
+    if (client->_status.load(std::memory_order_relaxed) != WS_DISCONNECTED) {
+      return false;
+    }
+    _unlist(client, gone);
   }
+  _report(client, gone);
+  return true;
+}
+
+void AsyncWebSocket::_handleDisconnect(AsyncWebSocketClientState *client) {
+  std::list<AsyncWebSocketClient> gone;
+  {
+    // Under _ws_clients_lock, so that exactly one of this and _leave() delivers the disconnect
+    asyncsrv::lock_guard_type lock(_ws_clients_lock);
+    {
+      // The queue methods read _status under _queue_lock.  Nothing queued can go out now.
+      asyncsrv::lock_guard_type queue_lock(client->_queue_lock);
+      client->_status.store(WS_DISCONNECTED, std::memory_order_relaxed);
+      client->_dropOutput();
+    }
+    if (client == _inService) {
+      return;
+    }
+    _unlist(client, gone);
+  }
+  _report(client, gone);
+}
+
+template<typename F> void AsyncWebSocket::_forEachClient(F f) {
+  // A close can erase any client, so no iterator is held across f: the clients are taken in
+  // batches, each under one lock.  The list is in id order, so each batch starts at the first
+  // client past the last one taken.
+  constexpr size_t batchSize = 16;
+  uint32_t next = 0;
+  bool more = true;
+  while (more) {
+    std::shared_ptr<AsyncWebSocketClientState> batch[batchSize];  // keeps them while f runs
+    size_t taken = 0;
+    {
+      asyncsrv::lock_guard_type lock(_ws_clients_lock);
+      auto i = std::find_if(_clients.begin(), _clients.end(), [next](const AsyncWebSocketClient &c) {
+        return c.id() >= next;
+      });
+      for (; i != _clients.end() && taken < batchSize; ++i) {
+        batch[taken++] = i->_state;
+      }
+      more = i != _clients.end();
+      if (taken) {
+        next = batch[taken - 1]->_clientId + 1;
+        more = more && next != 0;  // 0: took the last possible id
+      }
+    }
+    for (size_t j = 0; j < taken; ++j) {
+      AsyncWebSocketClient pinned(AsyncWebSocketClient::Key(), std::move(batch[j]));
+      f(pinned);
+    }
+  }
+}
+
+void AsyncWebSocket::_unlist(AsyncWebSocketClientState *client, std::list<AsyncWebSocketClient> &gone) {
+  const auto iter = std::find_if(_clients.begin(), _clients.end(), [client](const AsyncWebSocketClient &c) {
+    return c._state.get() == client;
+  });
+  if (iter != _clients.end()) {
+    gone.splice(gone.end(), _clients, iter);
+  }
+}
+
+void AsyncWebSocket::_report(AsyncWebSocketClientState *client, std::list<AsyncWebSocketClient> &gone) {
+  if (gone.empty()) {
+    return;
+  }
+  _handleEvent(&gone.front(), WS_EVT_DISCONNECT, NULL, NULL, 0);
+  client->_facade = nullptr;
+  client->_server.store(nullptr, std::memory_order_relaxed);
+}
+
+std::list<AsyncWebSocketClient> AsyncWebSocket::getClients() const {
+  asyncsrv::lock_guard_type lock(_ws_clients_lock);
+  return _clients;
 }
 
 bool AsyncWebSocket::availableForWriteAll() {
@@ -1095,27 +1389,25 @@ void AsyncWebSocket::close(uint32_t id, uint16_t code, const char *message) {
 }
 
 void AsyncWebSocket::closeAll(uint16_t code, const char *message) {
-  asyncsrv::lock_guard_type lock(_ws_clients_lock);
-  for (auto &c : _clients) {
+  _forEachClient([code, message](AsyncWebSocketClient &c) {
     if (c.status() == WS_CONNECTED) {
       c.close(code, message);
     }
-  }
+  });
 }
 
 void AsyncWebSocket::cleanupClients(uint16_t maxClients) {
-  asyncsrv::lock_guard_type lock(_ws_clients_lock);
-  const size_t c = count();
-  if (c > maxClients) {
-    async_ws_log_v("[%s] CLEANUP %" PRIu32 " (%u/%" PRIu16 ")", _url.c_str(), _clients.front().id(), c, maxClients);
-    _clients.front().close();
-  }
-
-  for (auto i = _clients.begin(); i != _clients.end(); ++i) {
-    if (i->shouldBeDeleted()) {
-      _clients.erase(i);
-      break;
+  std::shared_ptr<AsyncWebSocketClientState> oldest;
+  {
+    asyncsrv::lock_guard_type lock(_ws_clients_lock);
+    const size_t c = count();
+    if (c > maxClients) {
+      async_ws_log_v("[%s] CLEANUP %" PRIu32 " (%u/%" PRIu16 ")", _url.c_str(), _clients.front().id(), c, maxClients);
+      oldest = _clients.front()._state;
     }
+  }
+  if (oldest) {
+    AsyncWebSocketClient(AsyncWebSocketClient::Key(), std::move(oldest)).close();
   }
 }
 
@@ -1126,16 +1418,15 @@ bool AsyncWebSocket::ping(uint32_t id, const uint8_t *data, size_t len) {
 }
 
 AsyncWebSocket::SendStatus AsyncWebSocket::pingAll(const uint8_t *data, size_t len) {
-  asyncsrv::lock_guard_type lock(_ws_clients_lock);
   size_t hit = 0;
   size_t miss = 0;
-  for (auto &c : _clients) {
+  _forEachClient([&hit, &miss, data, len](AsyncWebSocketClient &c) {
     if (c.status() == WS_CONNECTED && c.ping(data, len)) {
       hit++;
     } else {
       miss++;
     }
-  }
+  });
   return hit == 0 ? DISCARDED : (miss == 0 ? ENQUEUED : PARTIALLY_ENQUEUED);
 }
 
@@ -1237,16 +1528,15 @@ AsyncWebSocket::SendStatus AsyncWebSocket::textAll(AsyncWebSocketMessageBuffer *
 }
 
 AsyncWebSocket::SendStatus AsyncWebSocket::textAll(AsyncWebSocketSharedBuffer buffer) {
-  asyncsrv::lock_guard_type lock(_ws_clients_lock);
   size_t hit = 0;
   size_t miss = 0;
-  for (auto &c : _clients) {
+  _forEachClient([&hit, &miss, &buffer](AsyncWebSocketClient &c) {
     if (c.status() == WS_CONNECTED && c.text(buffer)) {
       hit++;
     } else {
       miss++;
     }
-  }
+  });
   return hit == 0 ? DISCARDED : (miss == 0 ? ENQUEUED : PARTIALLY_ENQUEUED);
 }
 
@@ -1329,16 +1619,15 @@ AsyncWebSocket::SendStatus AsyncWebSocket::binaryAll(AsyncWebSocketMessageBuffer
   return status;
 }
 AsyncWebSocket::SendStatus AsyncWebSocket::binaryAll(AsyncWebSocketSharedBuffer buffer) {
-  asyncsrv::lock_guard_type lock(_ws_clients_lock);
   size_t hit = 0;
   size_t miss = 0;
-  for (auto &c : _clients) {
+  _forEachClient([&hit, &miss, &buffer](AsyncWebSocketClient &c) {
     if (c.status() == WS_CONNECTED && c.binary(buffer)) {
       hit++;
     } else {
       miss++;
     }
-  }
+  });
   return hit == 0 ? DISCARDED : (miss == 0 ? ENQUEUED : PARTIALLY_ENQUEUED);
 }
 
