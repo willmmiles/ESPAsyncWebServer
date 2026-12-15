@@ -547,7 +547,7 @@ size_t AsyncWebSocketClientState::queueLen() const {
 
 bool AsyncWebSocketClientState::canSend() const {
   asyncsrv::lock_guard_type lock(_queue_lock);
-  return _messageQueue.size() < WS_MAX_QUEUED_MESSAGES;
+  return (_messageQueue.size() < WS_MAX_QUEUED_MESSAGES) && (_status.load(std::memory_order_relaxed) == WS_CONNECTED);
 }
 
 bool AsyncWebSocketClientState::_queueControl(uint8_t opcode, const uint8_t *data, size_t len, bool mask) {
