@@ -68,20 +68,25 @@ static AsyncWebSocketSharedBuffer makeSharedBuffer(const uint8_t *message, size_
 static std::unique_ptr<char[]> formatMessage(int (*vformat)(char *, size_t, const char *, va_list), size_t &len, const char *format, va_list arg) {
   va_list measure;
   va_copy(measure, arg);
-  len = vformat(nullptr, 0, format, measure);
+  const int measured = vformat(nullptr, 0, format, measure);  // negative on an encoding error
   va_end(measure);
 
-  if (len == 0) {
+  if (measured <= 0) {
     return nullptr;
   }
 
-  std::unique_ptr<char[]> buffer(new (std::nothrow) char[len + 1]);
+  const size_t capacity = size_t(measured) + 1;  // in size_t: measured may be INT_MAX
+  std::unique_ptr<char[]> buffer(new (std::nothrow) char[capacity]);
   if (!buffer) {
     async_ws_log_e("Failed to allocate");
     return nullptr;
   }
 
-  len = vformat(buffer.get(), len + 1, format, arg);
+  const int written = vformat(buffer.get(), capacity, format, arg);
+  if (written < 0 || written > measured) {
+    return nullptr;
+  }
+  len = written;
   return buffer;
 }
 
