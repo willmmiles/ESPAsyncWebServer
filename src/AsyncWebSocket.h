@@ -35,6 +35,7 @@
 #include <deque>
 #include <list>
 #include <memory>
+#include <new>
 
 #if defined(ESP8266) || defined(TARGET_RP2040) || defined(TARGET_RP2350) || defined(PICO_RP2040) || defined(PICO_RP2350)
 #include <Hash.h>
@@ -281,6 +282,63 @@ public:
 #endif
 };
 
+// What AsyncWebSocket::client(id) returns: a client, or none, used as the pointer it once was.
+// It holds a copy of the client, so it stays usable from any task.  It does not convert to
+// AsyncWebSocketClient *, which would point into it and dangle once it goes.
+class AsyncWebSocketClientPtr {
+public:
+  AsyncWebSocketClientPtr() {}
+  AsyncWebSocketClientPtr(std::nullptr_t) {}
+  explicit AsyncWebSocketClientPtr(const AsyncWebSocketClient &client) : _client(new(_storage) AsyncWebSocketClient(client)) {}
+  AsyncWebSocketClientPtr(const AsyncWebSocketClientPtr &other) : _client(other._client ? new(_storage) AsyncWebSocketClient(*other) : nullptr) {}
+  AsyncWebSocketClientPtr &operator=(const AsyncWebSocketClientPtr &other) {
+    if (this != &other) {
+      reset();
+      if (other._client) {
+        _client = new (_storage) AsyncWebSocketClient(*other);
+      }
+    }
+    return *this;
+  }
+  ~AsyncWebSocketClientPtr() {
+    reset();
+  }
+
+  AsyncWebSocketClient *operator->() const {
+    return _client;
+  }
+  AsyncWebSocketClient &operator*() const {
+    return *_client;
+  }
+  explicit operator bool() const {
+    return _client;
+  }
+  bool operator==(std::nullptr_t) const {
+    return !_client;
+  }
+  bool operator!=(std::nullptr_t) const {
+    return _client;
+  }
+
+private:
+  void reset() {
+    if (_client) {
+      _client->~AsyncWebSocketClient();
+      _client = nullptr;
+    }
+  }
+
+  alignas(AsyncWebSocketClient) unsigned char _storage[sizeof(AsyncWebSocketClient)];
+  AsyncWebSocketClient *_client = nullptr;  // in _storage, or null for none
+};
+
+inline bool operator==(std::nullptr_t, const AsyncWebSocketClientPtr &client) {
+  return client == nullptr;
+}
+inline bool operator!=(std::nullptr_t, const AsyncWebSocketClientPtr &client) {
+  return client != nullptr;
+}
+
 using AwsHandshakeHandler = std::function<bool(AsyncWebServerRequest *request)>;
 using AwsEventHandler = std::function<void(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len)>;
 
@@ -345,7 +403,8 @@ public:
   bool availableForWrite(uint32_t id);
 
   size_t count() const;
-  AsyncWebSocketClient *client(uint32_t id);
+  // The client with this id, if it is connected
+  AsyncWebSocketClientPtr client(uint32_t id);
   bool hasClient(uint32_t id) {
     return client(id) != nullptr;
   }
