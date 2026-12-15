@@ -504,6 +504,7 @@ void AsyncWebSocketClientState::_runQueue(asyncsrv::unique_lock_type &lock) {
       _controlQueue.pop_front();
       if (opcode == WS_DISCONNECT && _status.load(std::memory_order_relaxed) == WS_DISCONNECTING) {
         async_ws_log_v("[%s][%" PRIu32 "] DISCONNECT SENT", _url(), _clientId);
+        _dropOutput();  // nothing may follow a Close frame, even if the close below waits
         // Unlock before closing: close() can report the disconnect at once, which takes
         // _ws_clients_lock before _queue_lock, and can free this state, _queue_lock included,
         // with its last handle -- nothing after close() may touch any member.
