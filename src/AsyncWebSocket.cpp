@@ -90,6 +90,11 @@ static std::unique_ptr<char[]> formatMessage(int (*vformat)(char *, size_t, cons
   return buffer;
 }
 
+// Whether a Close frame may carry this status code (RFC 6455 7.4)
+static bool closeCodeValid(uint16_t code) {
+  return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999);
+}
+
 static size_t webSocketSendFrameWindow(AsyncClient *client) {
   if (!client || !client->canSend()) {
     return 0;
@@ -898,7 +903,14 @@ bool AsyncWebSocketClientState::_handleClientFrame(uint8_t *data, size_t datalen
         }
         if (answer) {
           _client->ackLater();
-          _queueControl(WS_DISCONNECT, data, datalen);
+          // The answer carries the status code alone, or 1002 for a body too short for one or a code
+          // that may not be sent
+          uint8_t code[2] = {WS_CLOSE_PROTOCOL_ERROR >> 8, WS_CLOSE_PROTOCOL_ERROR & 0xFF};
+          if (datalen >= 2 && closeCodeValid((uint16_t)(data[0] << 8) + data[1])) {
+            code[0] = data[0];
+            code[1] = data[1];
+          }
+          _queueControl(WS_DISCONNECT, datalen ? code : nullptr, datalen ? 2 : 0);
           // Pass up the close frame error information, after the answer so that a close() from the
           // handler cannot replace it
           if (datalen >= 2) {
