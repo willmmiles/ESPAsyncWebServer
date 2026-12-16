@@ -631,6 +631,9 @@ void AsyncWebSocketClientState::close(uint16_t code, const char *message) {
       size_t mlen = strlen(message);
       if (mlen > 123) {
         mlen = 123;
+        while (mlen && (message[mlen] & 0xC0) == 0x80) {
+          --mlen;  // not through a UTF-8 character
+        }
       }
       packetLen += mlen;
     }
