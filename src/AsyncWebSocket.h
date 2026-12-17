@@ -399,6 +399,7 @@ public:
   bool enabled() const {
     return _enabled;
   }
+  // Here, and in what the *All() sends return, a client that is closing counts as absent
   bool availableForWriteAll();
   bool availableForWrite(uint32_t id);
 
