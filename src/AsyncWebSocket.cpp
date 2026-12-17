@@ -253,7 +253,7 @@ private:
   AwsFrameInfo _pinfo;
   std::unique_ptr<uint8_t[]> _pbuffer;  // Payload buffer for torn control frames
 
-  bool _queueControl(uint8_t opcode, const uint8_t *data = nullptr, size_t len = 0, bool mask = false);
+  bool _queueControl(uint8_t opcode, const uint8_t *data = nullptr, size_t len = 0, bool limited = false);
   // limited: refused once the control queue holds WS_MAX_QUEUED_MESSAGES, like a message
   bool _queueControl(AsyncWebSocketMessage &&message, bool limited = false);
   bool _queueMessage(AsyncWebSocketSharedBuffer buffer, uint8_t opcode = WS_TEXT, bool mask = false);
@@ -550,14 +550,14 @@ bool AsyncWebSocketClientState::canSend() const {
   return (_messageQueue.size() < WS_MAX_QUEUED_MESSAGES) && (_status.load(std::memory_order_relaxed) == WS_CONNECTED);
 }
 
-bool AsyncWebSocketClientState::_queueControl(uint8_t opcode, const uint8_t *data, size_t len, bool mask) {
+bool AsyncWebSocketClientState::_queueControl(uint8_t opcode, const uint8_t *data, size_t len, bool limited) {
   if (!data) {
     len = 0;
   } else if (len > 125) {
     return false;  // more than a control frame can carry
   }
   AsyncWebSocketSharedBuffer buffer = len ? makeSharedBuffer(data, len) : AsyncWebSocketSharedBuffer{};
-  return _queueControl(AsyncWebSocketMessage(std::move(buffer), opcode, len && mask));
+  return _queueControl(AsyncWebSocketMessage(std::move(buffer), opcode), limited);
 }
 
 bool AsyncWebSocketClientState::_queueControl(AsyncWebSocketMessage &&message, bool limited) {
@@ -569,6 +569,13 @@ bool AsyncWebSocketClientState::_queueControl(AsyncWebSocketMessage &&message, b
   }
   if (limited && _controlQueue.size() >= WS_MAX_QUEUED_MESSAGES) {
     return false;
+  }
+  // An answer to a Ping replaces one not yet started: only the latest Ping needs an answer
+  // (RFC 6455 5.5.3), so a client cannot fill the queue with Pings
+  if (!limited && message.opcode() == WS_PONG && !_controlQueue.empty() && _controlQueue.back().opcode() == WS_PONG
+      && !(_controlQueue.size() == 1 && _sendingControl && _frameSent)) {
+    _controlQueue.back() = std::move(message);
+    return true;
   }
 
   _controlQueue.push_back(std::move(message));
@@ -657,7 +664,7 @@ void AsyncWebSocketClientState::close(uint16_t code, const char *message) {
 }
 
 bool AsyncWebSocketClientState::ping(const uint8_t *data, size_t len) {
-  return _queueControl(WS_PING, data, len);
+  return _queueControl(WS_PING, data, len, true);
 }
 
 void AsyncWebSocketClientState::_onError(int8_t err) {
