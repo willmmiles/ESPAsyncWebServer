@@ -110,7 +110,7 @@ void AsyncEventSourceClient::_attach() {
   _client->setRxTimeout(0);
   _client->onError(NULL, NULL);
   _client->onAck(
-    [](void *r, AsyncClient *c, size_t len, uint32_t time) {
+    [](void *r, AsyncClient *c, size_t len, uint32_t time) noexcept {
       (void)c;
       // Pin the client for the duration of the callback, so a release while it
       // runs cannot free it. A release by another task before the callback
@@ -121,7 +121,7 @@ void AsyncEventSourceClient::_attach() {
     this
   );
   _client->onPoll(
-    [](void *r, AsyncClient *c) {
+    [](void *r, AsyncClient *c) noexcept {
       (void)c;
       AsyncEventSourceClientPtr self = static_cast<AsyncEventSourceClient *>(r)->shared_from_this();
       self->_onPoll();
@@ -130,7 +130,7 @@ void AsyncEventSourceClient::_attach() {
   );
   _client->onData(NULL, NULL);
   _client->onTimeout(
-    [](void *r, AsyncClient *c, uint32_t time) {
+    [](void *r, AsyncClient *c, uint32_t time) noexcept {
       (void)c;
       AsyncEventSourceClientPtr self = static_cast<AsyncEventSourceClient *>(r)->shared_from_this();
       self->_onTimeout(time);
@@ -138,7 +138,7 @@ void AsyncEventSourceClient::_attach() {
     this
   );
   _client->onDisconnect(
-    [](void *r, AsyncClient *c) {
+    [](void *r, AsyncClient *c) noexcept {
       (void)c;
       // Pin first: _onDisconnect() may drop the server's reference. The
       // AsyncClient is not deleted here: any task holding a handle may still be

@@ -1346,7 +1346,7 @@ AsyncWebSocketClient *AsyncWebSocket::_newClient(AsyncWebServerRequest *request)
   // Each callback does nothing once Reported, and otherwise pins the state, so that a disconnect
   // delivered meanwhile, on any task, leaves it
   tcp->onError(
-    [](void *r, AsyncClient *c, int8_t error) {
+    [](void *r, AsyncClient *c, int8_t error) noexcept {
       (void)c;
       AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
       if (client->_getServer()) {
@@ -1356,7 +1356,7 @@ AsyncWebSocketClient *AsyncWebSocket::_newClient(AsyncWebServerRequest *request)
     client
   );
   tcp->onAck(
-    [](void *r, AsyncClient *c, size_t len, uint32_t time) {
+    [](void *r, AsyncClient *c, size_t len, uint32_t time) noexcept {
       (void)c;
       AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
       if (client->_getServer()) {
@@ -1366,7 +1366,7 @@ AsyncWebSocketClient *AsyncWebSocket::_newClient(AsyncWebServerRequest *request)
     client
   );
   tcp->onDisconnect(
-    [](void *r, AsyncClient *c) {
+    [](void *r, AsyncClient *c) noexcept {
       (void)c;
       AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
       if (AsyncWebSocket *server = client->_getServer()) {
@@ -1378,7 +1378,7 @@ AsyncWebSocketClient *AsyncWebSocket::_newClient(AsyncWebServerRequest *request)
     client
   );
   tcp->onTimeout(
-    [](void *r, AsyncClient *c, uint32_t time) {
+    [](void *r, AsyncClient *c, uint32_t time) noexcept {
       (void)c;
       AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
       if (client->_getServer()) {
@@ -1388,7 +1388,7 @@ AsyncWebSocketClient *AsyncWebSocket::_newClient(AsyncWebServerRequest *request)
     client
   );
   tcp->onData(
-    [](void *r, AsyncClient *c, void *buf, size_t len) {
+    [](void *r, AsyncClient *c, void *buf, size_t len) noexcept {
       (void)c;
       AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
       AsyncWebSocket *server = client->_getServer();
@@ -1403,7 +1403,7 @@ AsyncWebSocketClient *AsyncWebSocket::_newClient(AsyncWebServerRequest *request)
     client
   );
   tcp->onPoll(
-    [](void *r, AsyncClient *c) {
+    [](void *r, AsyncClient *c) noexcept {
       (void)c;
       AsyncWebSocketClientState *client = static_cast<AsyncWebSocketClientState *>(r);
       if (client->_getServer()) {
@@ -2012,7 +2012,7 @@ void AsyncWebSocketResponse::_respond(AsyncWebServerRequest *request) {
   // here we are loosing time on one RTT delay, but with current design we can't get rid of Req/Resp objects other way
   _request = request;
   request->client()->onAck(
-    [](void *r, AsyncClient *c, size_t len, uint32_t time) {
+    [](void *r, AsyncClient *c, size_t len, uint32_t time) noexcept {
       if (len) {
         static_cast<AsyncWebSocketResponse *>(r)->_switchClient();
       }

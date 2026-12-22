@@ -635,12 +635,13 @@ private:
   uint8_t _chunkedLastChar;
   void _parseChunkedBytes(uint8_t *data, size_t len);
 
-  void _onPoll();
-  void _onAck(size_t len, uint32_t time);
-  void _onError(int8_t error);
-  void _onTimeout(uint32_t time);
-  void _onDisconnect();
-  void _onData(void *buf, size_t len);
+  // Run only from AsyncTCP callbacks; noexcept spares them the unwind cleanups.
+  void _onPoll() noexcept;
+  void _onAck(size_t len, uint32_t time) noexcept;
+  void _onError(int8_t error) noexcept;
+  void _onTimeout(uint32_t time) noexcept;
+  void _onDisconnect() noexcept;
+  void _onData(void *buf, size_t len) noexcept;
   // Both may destroy the request: callers hold a reference or return at once.
   void _completeRequest();
   void _leaveCloseToClient();

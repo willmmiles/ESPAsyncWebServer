@@ -46,7 +46,7 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
     _itemBufferIndex(0), _itemIsFile(false), _chunkStartIndex(0), _chunkOffset(0), _chunkSize(0), _chunkedParseState(CHUNK_NONE), _chunkedLastChar(0),
     _tempObject(NULL) {
   c->onError(
-    [](void *r, AsyncClient *client, int8_t error) {
+    [](void *r, AsyncClient *client, int8_t error) noexcept {
       (void)client;
       // async_ws_log_e("AsyncWebServerRequest::_onError");
       static_cast<AsyncWebServerRequest *>(r)->_onError(error);
@@ -54,7 +54,7 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
     this
   );
   c->onAck(
-    [](void *r, AsyncClient *client, size_t len, uint32_t time) {
+    [](void *r, AsyncClient *client, size_t len, uint32_t time) noexcept {
       (void)client;
       // async_ws_log_e("AsyncWebServerRequest::_onAck");
       static_cast<AsyncWebServerRequest *>(r)->_onAck(len, time);
@@ -62,7 +62,7 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
     this
   );
   c->onDisconnect(
-    [](void *r, AsyncClient *client) {
+    [](void *r, AsyncClient *client) noexcept {
       (void)client;
       // async_ws_log_e("AsyncWebServerRequest::_onDisconnect");
       static_cast<AsyncWebServerRequest *>(r)->_onDisconnect();
@@ -70,7 +70,7 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
     this
   );
   c->onTimeout(
-    [](void *r, AsyncClient *client, uint32_t time) {
+    [](void *r, AsyncClient *client, uint32_t time) noexcept {
       (void)client;
       // async_ws_log_e("AsyncWebServerRequest::_onTimeout");
       static_cast<AsyncWebServerRequest *>(r)->_onTimeout(time);
@@ -78,7 +78,7 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
     this
   );
   c->onData(
-    [](void *r, AsyncClient *client, void *buf, size_t len) {
+    [](void *r, AsyncClient *client, void *buf, size_t len) noexcept {
       (void)client;
       // async_ws_log_e("AsyncWebServerRequest::_onData");
       static_cast<AsyncWebServerRequest *>(r)->_onData(buf, len);
@@ -86,7 +86,7 @@ AsyncWebServerRequest::AsyncWebServerRequest(AsyncWebServer *s, AsyncClient *c)
     this
   );
   c->onPoll(
-    [](void *r, AsyncClient *client) {
+    [](void *r, AsyncClient *client) noexcept {
       (void)client;
       // async_ws_log_e("AsyncWebServerRequest::_onPoll");
       static_cast<AsyncWebServerRequest *>(r)->_onPoll();
@@ -122,7 +122,7 @@ AsyncWebServerRequest::~AsyncWebServerRequest() {
   }
 }
 
-void AsyncWebServerRequest::_onData(void *buf, size_t len) {
+void AsyncWebServerRequest::_onData(void *buf, size_t len) noexcept {
   std::shared_ptr<AsyncWebServerRequest> self = _this;  // Ensure we stay in scope over the function
 
   // SSL/TLS handshake detection
@@ -257,7 +257,7 @@ void AsyncWebServerRequest::_onData(void *buf, size_t len) {
   }
 }
 
-void AsyncWebServerRequest::_onPoll() {
+void AsyncWebServerRequest::_onPoll() noexcept {
   std::shared_ptr<AsyncWebServerRequest> self = _this;  // Ensure we stay in scope over the function
   // os_printf("p\n");
   if (_response && _client && _client->canSend()) {
@@ -268,7 +268,7 @@ void AsyncWebServerRequest::_onPoll() {
   }
 }
 
-void AsyncWebServerRequest::_onAck(size_t len, uint32_t time) {
+void AsyncWebServerRequest::_onAck(size_t len, uint32_t time) noexcept {
   // os_printf("a:%u:%u\n", len, time);
   if (!_response || _response->_finished()) {
     return;
@@ -319,11 +319,11 @@ void AsyncWebServerRequest::_leaveCloseToClient() {
   }
 }
 
-void AsyncWebServerRequest::_onError(int8_t error) {
+void AsyncWebServerRequest::_onError(int8_t error) noexcept {
   (void)error;
 }
 
-void AsyncWebServerRequest::_onTimeout(uint32_t time) {
+void AsyncWebServerRequest::_onTimeout(uint32_t time) noexcept {
   (void)time;
   // os_printf("TIMEOUT: %u, state: %s\n", time, _client->stateToString());
   // We do not need to lock the shared pointer here as we do no work after closing the client
@@ -334,7 +334,7 @@ void AsyncWebServerRequest::onDisconnect(ArDisconnectHandler fn) {
   _onDisconnectfn = fn;
 }
 
-void AsyncWebServerRequest::_onDisconnect() {
+void AsyncWebServerRequest::_onDisconnect() noexcept {
   async_ws_log_v("onDisconnect() cb for request: %s", _url.c_str());
   if (_onDisconnectfn) {
     _onDisconnectfn();
