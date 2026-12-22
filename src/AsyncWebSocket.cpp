@@ -1460,7 +1460,7 @@ void AsyncWebSocket::_onDisconnect(AsyncWebSocketClientState *client) {
   _deliverDisconnect(client, gone);
 }
 
-template<typename F> void AsyncWebSocket::_forEachClient(F f) {
+void AsyncWebSocket::_forEachClient(void (*f)(void *, AsyncWebSocketClient &), void *ctx) {
   // A close can erase any client, so no iterator is held across f: the clients are taken in
   // batches, each under one lock.  The list is in id order, so each batch starts at the first
   // client past the last one taken.
@@ -1486,9 +1486,19 @@ template<typename F> void AsyncWebSocket::_forEachClient(F f) {
     }
     for (size_t j = 0; j < taken; ++j) {
       AsyncWebSocketClient pinned(AsyncWebSocketClient::Key(), std::move(batch[j]));
-      f(pinned);
+      f(ctx, pinned);
     }
   }
+}
+
+// Only this shim is instantiated per functor; the walk above is shared.
+template<typename F> void AsyncWebSocket::_forEachClient(F f) {
+  _forEachClient(
+    [](void *ctx, AsyncWebSocketClient &c) {
+      (*static_cast<F *>(ctx))(c);
+    },
+    &f
+  );
 }
 
 void AsyncWebSocket::_unlist(AsyncWebSocketClientState *client, std::list<AsyncWebSocketClient> &gone) {

@@ -414,6 +414,7 @@ private:
   void _callHandler(AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len);
   // Calls f once on each listed client, outside _clientsLock.  f may close any client.
   template<typename F> void _forEachClient(F f);
+  void _forEachClient(void (*f)(void *, AsyncWebSocketClient &), void *ctx);
 
 public:
   typedef enum {
