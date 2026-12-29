@@ -8,11 +8,19 @@
 #include <WString.h>
 #endif
 
+// Inline variables share one copy across the whole program; before C++17, each
+// source file that uses a string gets its own.
+#if __cplusplus >= 201703L
+#define ASYNCSRV_LITERAL inline constexpr
+#else
+#define ASYNCSRV_LITERAL static constexpr
+#endif
+
 // Platform-specific string storage and return type
 #ifdef ARDUINO_ARCH_ESP8266
 // On ESP8266, use PROGMEM storage and return __FlashStringHelper*
 #include <pgmspace.h>
-#define DECLARE_STR(name, value) static const char name##_PROGMEM[] PROGMEM = value
+#define DECLARE_STR(name, value) ASYNCSRV_LITERAL const char name##_PROGMEM[] PROGMEM = value
 #define STR(name)                (reinterpret_cast<const __FlashStringHelper *>(name##_PROGMEM))
 #define STR_RETURN_TYPE          const __FlashStringHelper *
 #else
@@ -30,175 +38,175 @@ using ::emptyString;
 inline const String emptyString{};
 #endif
 
-static constexpr const char empty[] = "";
+ASYNCSRV_LITERAL const char empty[] = "";
 
-static constexpr const char T__opaque[] = "\", opaque=\"";
-static constexpr const char T_100_CONTINUE[] = "100-continue";
-static constexpr const char T_13[] = "13";
-static constexpr const char T_ACCEPT[] = "Accept";
-static constexpr const char T_Accept_Query[] = "Accept-Query";
-static constexpr const char T_Accept_Ranges[] = "Accept-Ranges";
-static constexpr const char T_attachment[] = "attachment; filename=\"";
-static constexpr const char T_AUTH[] = "Authorization";
-static constexpr const char T_auth_nonce[] = "\", qop=\"auth\", nonce=\"";
-static constexpr const char T_BASIC[] = "Basic";
-static constexpr const char T_BASIC_REALM[] = "Basic realm=\"";
-static constexpr const char T_BEARER[] = "Bearer";
-static constexpr const char T_BODY[] = "body";
-static constexpr const char T_Cache_Control[] = "Cache-Control";
-static constexpr const char T_chunked[] = "chunked";
-static constexpr const char T_close[] = "close";
-static constexpr const char T_cnonce[] = "cnonce";
-static constexpr const char T_Connection[] = "Connection";
-static constexpr const char T_Content_Disposition[] = "Content-Disposition";
-static constexpr const char T_Content_Encoding[] = "Content-Encoding";
-static constexpr const char T_Content_Length[] = "Content-Length";
-static constexpr const char T_Content_Type[] = "Content-Type";
-static constexpr const char T_Content_Location[] = "Content-Location";
-static constexpr const char T_Cookie[] = "Cookie";
-static constexpr const char T_CORS_ACAC[] = "Access-Control-Allow-Credentials";
-static constexpr const char T_CORS_ACAH[] = "Access-Control-Allow-Headers";
-static constexpr const char T_CORS_ACAM[] = "Access-Control-Allow-Methods";
-static constexpr const char T_CORS_ACAO[] = "Access-Control-Allow-Origin";
-static constexpr const char T_CORS_ACMA[] = "Access-Control-Max-Age";
-static constexpr const char T_CORS_O[] = "Origin";
-static constexpr const char T_data_[] = "data: ";
-static constexpr const char T_Date[] = "Date";
-static constexpr const char T_DIGEST[] = "Digest";
-static constexpr const char T_DIGEST_[] = "Digest ";
-static constexpr const char T_ETag[] = "ETag";
-static constexpr const char T_event_[] = "event: ";
-static constexpr const char T_EXPECT[] = "Expect";
-static constexpr const char T_FALSE[] = "false";
-static constexpr const char T_filename[] = "filename";
-static constexpr const char T_gzip[] = "gzip";
-static constexpr const char T_Host[] = "host";
-static constexpr const char T_HTTP_1_0[] = "HTTP/1.0";
-static constexpr const char T_HTTP_100_CONT[] = "HTTP/1.1 100 Continue\r\n\r\n";
-static constexpr const char T_id__[] = "id: ";
-static constexpr const char T_IMS[] = "If-Modified-Since";
-static constexpr const char T_INM[] = "If-None-Match";
-static constexpr const char T_inline[] = "inline";
-static constexpr const char T_keep_alive[] = "keep-alive";
-static constexpr const char T_Last_Event_ID[] = "Last-Event-ID";
-static constexpr const char T_Last_Modified[] = "Last-Modified";
-static constexpr const char T_LOCATION[] = "Location";
-static constexpr const char T_LOGIN_REQ[] = "Login Required";
-static constexpr const char T_MULTIPART_[] = "multipart/";
-static constexpr const char T_name[] = "name";
-static constexpr const char T_nc[] = "nc";
-static constexpr const char T_no_cache[] = "no-cache";
-static constexpr const char T_nonce[] = "nonce";
-static constexpr const char T_none[] = "none";
-static constexpr const char T_opaque[] = "opaque";
-static constexpr const char T_qop[] = "qop";
-static constexpr const char T_realm[] = "realm";
-static constexpr const char T_realm__[] = "realm=\"";
-static constexpr const char T_response[] = "response";
-static constexpr const char T_retry_[] = "retry: ";
-static constexpr const char T_retry_after[] = "Retry-After";
-static constexpr const char T_nn[] = "\n\n";
-static constexpr const char T_rn[] = "\r\n";
-static constexpr const char T_rnrn[] = "\r\n\r\n";
-static constexpr const char T_Server[] = "Server";
-static constexpr const char T_stale_true[] = ", stale=true";
-static constexpr const char T_Transfer_Encoding[] = "Transfer-Encoding";
-static constexpr const char T_TRUE[] = "true";
-static constexpr const char T_UPGRADE[] = "Upgrade";
-static constexpr const char T_uri[] = "uri";
-static constexpr const char T_username[] = "username";
-static constexpr const char T_hex_chars[] = "0123456789abcdef";
-static constexpr const char T_WS[] = "websocket";
-static constexpr const char T_WWW_AUTH[] = "WWW-Authenticate";
-static constexpr const char T_X_Expected_Entity_Length[] = "X-Expected-Entity-Length";
-static constexpr const char T_BOUNDARY[] = "boundary=";
+ASYNCSRV_LITERAL const char T__opaque[] = "\", opaque=\"";
+ASYNCSRV_LITERAL const char T_100_CONTINUE[] = "100-continue";
+ASYNCSRV_LITERAL const char T_13[] = "13";
+ASYNCSRV_LITERAL const char T_ACCEPT[] = "Accept";
+ASYNCSRV_LITERAL const char T_Accept_Query[] = "Accept-Query";
+ASYNCSRV_LITERAL const char T_Accept_Ranges[] = "Accept-Ranges";
+ASYNCSRV_LITERAL const char T_attachment[] = "attachment; filename=\"";
+ASYNCSRV_LITERAL const char T_AUTH[] = "Authorization";
+ASYNCSRV_LITERAL const char T_auth_nonce[] = "\", qop=\"auth\", nonce=\"";
+ASYNCSRV_LITERAL const char T_BASIC[] = "Basic";
+ASYNCSRV_LITERAL const char T_BASIC_REALM[] = "Basic realm=\"";
+ASYNCSRV_LITERAL const char T_BEARER[] = "Bearer";
+ASYNCSRV_LITERAL const char T_BODY[] = "body";
+ASYNCSRV_LITERAL const char T_Cache_Control[] = "Cache-Control";
+ASYNCSRV_LITERAL const char T_chunked[] = "chunked";
+ASYNCSRV_LITERAL const char T_close[] = "close";
+ASYNCSRV_LITERAL const char T_cnonce[] = "cnonce";
+ASYNCSRV_LITERAL const char T_Connection[] = "Connection";
+ASYNCSRV_LITERAL const char T_Content_Disposition[] = "Content-Disposition";
+ASYNCSRV_LITERAL const char T_Content_Encoding[] = "Content-Encoding";
+ASYNCSRV_LITERAL const char T_Content_Length[] = "Content-Length";
+ASYNCSRV_LITERAL const char T_Content_Type[] = "Content-Type";
+ASYNCSRV_LITERAL const char T_Content_Location[] = "Content-Location";
+ASYNCSRV_LITERAL const char T_Cookie[] = "Cookie";
+ASYNCSRV_LITERAL const char T_CORS_ACAC[] = "Access-Control-Allow-Credentials";
+ASYNCSRV_LITERAL const char T_CORS_ACAH[] = "Access-Control-Allow-Headers";
+ASYNCSRV_LITERAL const char T_CORS_ACAM[] = "Access-Control-Allow-Methods";
+ASYNCSRV_LITERAL const char T_CORS_ACAO[] = "Access-Control-Allow-Origin";
+ASYNCSRV_LITERAL const char T_CORS_ACMA[] = "Access-Control-Max-Age";
+ASYNCSRV_LITERAL const char T_CORS_O[] = "Origin";
+ASYNCSRV_LITERAL const char T_data_[] = "data: ";
+ASYNCSRV_LITERAL const char T_Date[] = "Date";
+ASYNCSRV_LITERAL const char T_DIGEST[] = "Digest";
+ASYNCSRV_LITERAL const char T_DIGEST_[] = "Digest ";
+ASYNCSRV_LITERAL const char T_ETag[] = "ETag";
+ASYNCSRV_LITERAL const char T_event_[] = "event: ";
+ASYNCSRV_LITERAL const char T_EXPECT[] = "Expect";
+ASYNCSRV_LITERAL const char T_FALSE[] = "false";
+ASYNCSRV_LITERAL const char T_filename[] = "filename";
+ASYNCSRV_LITERAL const char T_gzip[] = "gzip";
+ASYNCSRV_LITERAL const char T_Host[] = "host";
+ASYNCSRV_LITERAL const char T_HTTP_1_0[] = "HTTP/1.0";
+ASYNCSRV_LITERAL const char T_HTTP_100_CONT[] = "HTTP/1.1 100 Continue\r\n\r\n";
+ASYNCSRV_LITERAL const char T_id__[] = "id: ";
+ASYNCSRV_LITERAL const char T_IMS[] = "If-Modified-Since";
+ASYNCSRV_LITERAL const char T_INM[] = "If-None-Match";
+ASYNCSRV_LITERAL const char T_inline[] = "inline";
+ASYNCSRV_LITERAL const char T_keep_alive[] = "keep-alive";
+ASYNCSRV_LITERAL const char T_Last_Event_ID[] = "Last-Event-ID";
+ASYNCSRV_LITERAL const char T_Last_Modified[] = "Last-Modified";
+ASYNCSRV_LITERAL const char T_LOCATION[] = "Location";
+ASYNCSRV_LITERAL const char T_LOGIN_REQ[] = "Login Required";
+ASYNCSRV_LITERAL const char T_MULTIPART_[] = "multipart/";
+ASYNCSRV_LITERAL const char T_name[] = "name";
+ASYNCSRV_LITERAL const char T_nc[] = "nc";
+ASYNCSRV_LITERAL const char T_no_cache[] = "no-cache";
+ASYNCSRV_LITERAL const char T_nonce[] = "nonce";
+ASYNCSRV_LITERAL const char T_none[] = "none";
+ASYNCSRV_LITERAL const char T_opaque[] = "opaque";
+ASYNCSRV_LITERAL const char T_qop[] = "qop";
+ASYNCSRV_LITERAL const char T_realm[] = "realm";
+ASYNCSRV_LITERAL const char T_realm__[] = "realm=\"";
+ASYNCSRV_LITERAL const char T_response[] = "response";
+ASYNCSRV_LITERAL const char T_retry_[] = "retry: ";
+ASYNCSRV_LITERAL const char T_retry_after[] = "Retry-After";
+ASYNCSRV_LITERAL const char T_nn[] = "\n\n";
+ASYNCSRV_LITERAL const char T_rn[] = "\r\n";
+ASYNCSRV_LITERAL const char T_rnrn[] = "\r\n\r\n";
+ASYNCSRV_LITERAL const char T_Server[] = "Server";
+ASYNCSRV_LITERAL const char T_stale_true[] = ", stale=true";
+ASYNCSRV_LITERAL const char T_Transfer_Encoding[] = "Transfer-Encoding";
+ASYNCSRV_LITERAL const char T_TRUE[] = "true";
+ASYNCSRV_LITERAL const char T_UPGRADE[] = "Upgrade";
+ASYNCSRV_LITERAL const char T_uri[] = "uri";
+ASYNCSRV_LITERAL const char T_username[] = "username";
+ASYNCSRV_LITERAL const char T_hex_chars[] = "0123456789abcdef";
+ASYNCSRV_LITERAL const char T_WS[] = "websocket";
+ASYNCSRV_LITERAL const char T_WWW_AUTH[] = "WWW-Authenticate";
+ASYNCSRV_LITERAL const char T_X_Expected_Entity_Length[] = "X-Expected-Entity-Length";
+ASYNCSRV_LITERAL const char T_BOUNDARY[] = "boundary=";
 static constexpr size_t T_BOUNDARY_LEN = sizeof(T_BOUNDARY) - 1;
 
 // HTTP Methods
-static constexpr const char T_GET[] = "GET";
-static constexpr const char T_POST[] = "POST";
-static constexpr const char T_PUT[] = "PUT";
-static constexpr const char T_DELETE[] = "DELETE";
-static constexpr const char T_PATCH[] = "PATCH";
-static constexpr const char T_HEAD[] = "HEAD";
-static constexpr const char T_OPTIONS[] = "OPTIONS";
-static constexpr const char T_PROPFIND[] = "PROPFIND";
-static constexpr const char T_LOCK[] = "LOCK";
-static constexpr const char T_UNLOCK[] = "UNLOCK";
-static constexpr const char T_PROPPATCH[] = "PROPPATCH";
-static constexpr const char T_MKCOL[] = "MKCOL";
-static constexpr const char T_MOVE[] = "MOVE";
-static constexpr const char T_COPY[] = "COPY";
-static constexpr const char T_UNKNOWN[] = "UNKNOWN";
-static constexpr const char T_CONNECT[] = "CONNECT";
-static constexpr const char T_TRACE[] = "TRACE";
-static constexpr const char T_SEARCH[] = "SEARCH";
-static constexpr const char T_BIND[] = "BIND";
-static constexpr const char T_REBIND[] = "REBIND";
-static constexpr const char T_UNBIND[] = "UNBIND";
-static constexpr const char T_ACL[] = "ACL";
-static constexpr const char T_PURGE[] = "PURGE";
-static constexpr const char T_LINK[] = "LINK";
-static constexpr const char T_UNLINK[] = "UNLINK";
-static constexpr const char T_QUERY[] = "QUERY";
+ASYNCSRV_LITERAL const char T_GET[] = "GET";
+ASYNCSRV_LITERAL const char T_POST[] = "POST";
+ASYNCSRV_LITERAL const char T_PUT[] = "PUT";
+ASYNCSRV_LITERAL const char T_DELETE[] = "DELETE";
+ASYNCSRV_LITERAL const char T_PATCH[] = "PATCH";
+ASYNCSRV_LITERAL const char T_HEAD[] = "HEAD";
+ASYNCSRV_LITERAL const char T_OPTIONS[] = "OPTIONS";
+ASYNCSRV_LITERAL const char T_PROPFIND[] = "PROPFIND";
+ASYNCSRV_LITERAL const char T_LOCK[] = "LOCK";
+ASYNCSRV_LITERAL const char T_UNLOCK[] = "UNLOCK";
+ASYNCSRV_LITERAL const char T_PROPPATCH[] = "PROPPATCH";
+ASYNCSRV_LITERAL const char T_MKCOL[] = "MKCOL";
+ASYNCSRV_LITERAL const char T_MOVE[] = "MOVE";
+ASYNCSRV_LITERAL const char T_COPY[] = "COPY";
+ASYNCSRV_LITERAL const char T_UNKNOWN[] = "UNKNOWN";
+ASYNCSRV_LITERAL const char T_CONNECT[] = "CONNECT";
+ASYNCSRV_LITERAL const char T_TRACE[] = "TRACE";
+ASYNCSRV_LITERAL const char T_SEARCH[] = "SEARCH";
+ASYNCSRV_LITERAL const char T_BIND[] = "BIND";
+ASYNCSRV_LITERAL const char T_REBIND[] = "REBIND";
+ASYNCSRV_LITERAL const char T_UNBIND[] = "UNBIND";
+ASYNCSRV_LITERAL const char T_ACL[] = "ACL";
+ASYNCSRV_LITERAL const char T_PURGE[] = "PURGE";
+ASYNCSRV_LITERAL const char T_LINK[] = "LINK";
+ASYNCSRV_LITERAL const char T_UNLINK[] = "UNLINK";
+ASYNCSRV_LITERAL const char T_QUERY[] = "QUERY";
 
 // Req content types
-static constexpr const char T_RCT_HTTP[] = "RCT_HTTP";
-static constexpr const char T_RCT_WS[] = "RCT_WS";
-static constexpr const char T_RCT_EVENT[] = "RCT_EVENT";
-static constexpr const char T_ERROR[] = "ERROR";
+ASYNCSRV_LITERAL const char T_RCT_HTTP[] = "RCT_HTTP";
+ASYNCSRV_LITERAL const char T_RCT_WS[] = "RCT_WS";
+ASYNCSRV_LITERAL const char T_RCT_EVENT[] = "RCT_EVENT";
+ASYNCSRV_LITERAL const char T_ERROR[] = "ERROR";
 
 // extensions & MIME-Types
-static constexpr const char T__avif[] = ".avif";    // AVIF: Highly compressed images. Compatible with all modern browsers.
-static constexpr const char T__csv[] = ".csv";      // CSV: Data logging and configuration
-static constexpr const char T__css[] = ".css";      // CSS: Styling for web interfaces
-static constexpr const char T__gif[] = ".gif";      // GIF: Simple animations. Legacy support
-static constexpr const char T__gz[] = ".gz";        // GZ: compressed files
-static constexpr const char T__htm[] = ".htm";      // HTM: Web interface files
-static constexpr const char T__html[] = ".html";    // HTML: Web interface files
-static constexpr const char T__ico[] = ".ico";      // ICO: Favicons, system icons. Legacy support
-static constexpr const char T__jpg[] = ".jpg";      // JPEG/JPG: Photos. Legacy support
-static constexpr const char T__js[] = ".js";        // JavaScript: Interactive functionality
-static constexpr const char T__json[] = ".json";    // JSON: Data exchange format
-static constexpr const char T__mp4[] = ".mp4";      // MP4: Proprietary format. Worse compression than WEBM.
-static constexpr const char T__mjs[] = ".mjs";      // MJS: JavaScript module format
-static constexpr const char T__opus[] = ".opus";    // OPUS: High compression audio format
-static constexpr const char T__pdf[] = ".pdf";      // PDF: Universal document format
-static constexpr const char T__png[] = ".png";      // PNG: Icons, logos, transparency. Legacy support
-static constexpr const char T__svg[] = ".svg";      // SVG: Vector graphics, icons (scalable, tiny file sizes)
-static constexpr const char T__ttf[] = ".ttf";      // TTF: Font file. Legacy support
-static constexpr const char T__txt[] = ".txt";      // TXT: Plain text files
-static constexpr const char T__webm[] = ".webm";    // WebM: Video. Open source, optimized for web. Compatible with all modern browsers.
-static constexpr const char T__webp[] = ".webp";    // WebP: Highly compressed images. Compatible with all modern browsers.
-static constexpr const char T__woff[] = ".woff";    // WOFF: Font file. Legacy support
-static constexpr const char T__woff2[] = ".woff2";  // WOFF2: Better compression. Compatible with all modern browsers.
-static constexpr const char T__xml[] = ".xml";      // XML: Configuration and data files
-static constexpr const char T_application_javascript[] = "application/javascript";  // Obsolete type for JavaScript
-static constexpr const char T_application_json[] = "application/json";
-static constexpr const char T_application_msgpack[] = "application/msgpack";
-static constexpr const char T_application_octet_stream[] = "application/octet-stream";
-static constexpr const char T_application_pdf[] = "application/pdf";
-static constexpr const char T_app_xform_urlencoded[] = "application/x-www-form-urlencoded";
-static constexpr const char T_audio_opus[] = "audio/opus";
-static constexpr const char T_font_ttf[] = "font/ttf";
-static constexpr const char T_font_woff[] = "font/woff";
-static constexpr const char T_font_woff2[] = "font/woff2";
-static constexpr const char T_image_avif[] = "image/avif";
-static constexpr const char T_image_gif[] = "image/gif";
-static constexpr const char T_image_jpeg[] = "image/jpeg";
-static constexpr const char T_image_png[] = "image/png";
-static constexpr const char T_image_svg_xml[] = "image/svg+xml";
-static constexpr const char T_image_webp[] = "image/webp";
-static constexpr const char T_image_x_icon[] = "image/x-icon";
-static constexpr const char T_text_css[] = "text/css";
-static constexpr const char T_text_csv[] = "text/csv";
-static constexpr const char T_text_event_stream[] = "text/event-stream";
-static constexpr const char T_text_html[] = "text/html";
-static constexpr const char T_text_javascript[] = "text/javascript";
-static constexpr const char T_text_plain[] = "text/plain";
-static constexpr const char T_text_xml[] = "text/xml";
-static constexpr const char T_video_mp4[] = "video/mp4";
-static constexpr const char T_video_webm[] = "video/webm";
+ASYNCSRV_LITERAL const char T__avif[] = ".avif";    // AVIF: Highly compressed images. Compatible with all modern browsers.
+ASYNCSRV_LITERAL const char T__csv[] = ".csv";      // CSV: Data logging and configuration
+ASYNCSRV_LITERAL const char T__css[] = ".css";      // CSS: Styling for web interfaces
+ASYNCSRV_LITERAL const char T__gif[] = ".gif";      // GIF: Simple animations. Legacy support
+ASYNCSRV_LITERAL const char T__gz[] = ".gz";        // GZ: compressed files
+ASYNCSRV_LITERAL const char T__htm[] = ".htm";      // HTM: Web interface files
+ASYNCSRV_LITERAL const char T__html[] = ".html";    // HTML: Web interface files
+ASYNCSRV_LITERAL const char T__ico[] = ".ico";      // ICO: Favicons, system icons. Legacy support
+ASYNCSRV_LITERAL const char T__jpg[] = ".jpg";      // JPEG/JPG: Photos. Legacy support
+ASYNCSRV_LITERAL const char T__js[] = ".js";        // JavaScript: Interactive functionality
+ASYNCSRV_LITERAL const char T__json[] = ".json";    // JSON: Data exchange format
+ASYNCSRV_LITERAL const char T__mp4[] = ".mp4";      // MP4: Proprietary format. Worse compression than WEBM.
+ASYNCSRV_LITERAL const char T__mjs[] = ".mjs";      // MJS: JavaScript module format
+ASYNCSRV_LITERAL const char T__opus[] = ".opus";    // OPUS: High compression audio format
+ASYNCSRV_LITERAL const char T__pdf[] = ".pdf";      // PDF: Universal document format
+ASYNCSRV_LITERAL const char T__png[] = ".png";      // PNG: Icons, logos, transparency. Legacy support
+ASYNCSRV_LITERAL const char T__svg[] = ".svg";      // SVG: Vector graphics, icons (scalable, tiny file sizes)
+ASYNCSRV_LITERAL const char T__ttf[] = ".ttf";      // TTF: Font file. Legacy support
+ASYNCSRV_LITERAL const char T__txt[] = ".txt";      // TXT: Plain text files
+ASYNCSRV_LITERAL const char T__webm[] = ".webm";    // WebM: Video. Open source, optimized for web. Compatible with all modern browsers.
+ASYNCSRV_LITERAL const char T__webp[] = ".webp";    // WebP: Highly compressed images. Compatible with all modern browsers.
+ASYNCSRV_LITERAL const char T__woff[] = ".woff";    // WOFF: Font file. Legacy support
+ASYNCSRV_LITERAL const char T__woff2[] = ".woff2";  // WOFF2: Better compression. Compatible with all modern browsers.
+ASYNCSRV_LITERAL const char T__xml[] = ".xml";      // XML: Configuration and data files
+ASYNCSRV_LITERAL const char T_application_javascript[] = "application/javascript";  // Obsolete type for JavaScript
+ASYNCSRV_LITERAL const char T_application_json[] = "application/json";
+ASYNCSRV_LITERAL const char T_application_msgpack[] = "application/msgpack";
+ASYNCSRV_LITERAL const char T_application_octet_stream[] = "application/octet-stream";
+ASYNCSRV_LITERAL const char T_application_pdf[] = "application/pdf";
+ASYNCSRV_LITERAL const char T_app_xform_urlencoded[] = "application/x-www-form-urlencoded";
+ASYNCSRV_LITERAL const char T_audio_opus[] = "audio/opus";
+ASYNCSRV_LITERAL const char T_font_ttf[] = "font/ttf";
+ASYNCSRV_LITERAL const char T_font_woff[] = "font/woff";
+ASYNCSRV_LITERAL const char T_font_woff2[] = "font/woff2";
+ASYNCSRV_LITERAL const char T_image_avif[] = "image/avif";
+ASYNCSRV_LITERAL const char T_image_gif[] = "image/gif";
+ASYNCSRV_LITERAL const char T_image_jpeg[] = "image/jpeg";
+ASYNCSRV_LITERAL const char T_image_png[] = "image/png";
+ASYNCSRV_LITERAL const char T_image_svg_xml[] = "image/svg+xml";
+ASYNCSRV_LITERAL const char T_image_webp[] = "image/webp";
+ASYNCSRV_LITERAL const char T_image_x_icon[] = "image/x-icon";
+ASYNCSRV_LITERAL const char T_text_css[] = "text/css";
+ASYNCSRV_LITERAL const char T_text_csv[] = "text/csv";
+ASYNCSRV_LITERAL const char T_text_event_stream[] = "text/event-stream";
+ASYNCSRV_LITERAL const char T_text_html[] = "text/html";
+ASYNCSRV_LITERAL const char T_text_javascript[] = "text/javascript";
+ASYNCSRV_LITERAL const char T_text_plain[] = "text/plain";
+ASYNCSRV_LITERAL const char T_text_xml[] = "text/xml";
+ASYNCSRV_LITERAL const char T_video_mp4[] = "video/mp4";
+ASYNCSRV_LITERAL const char T_video_webm[] = "video/webm";
 
 // Response codes - using DECLARE_STR macro for platform-specific storage
 DECLARE_STR(T_HTTP_CODE_100, "Continue");
@@ -246,7 +254,7 @@ DECLARE_STR(T_HTTP_CODE_505, "HTTP Version Not Supported");
 DECLARE_STR(T_HTTP_CODE_507, "Insufficient Storage");
 DECLARE_STR(T_HTTP_CODE_ANY, "Unknown code");
 
-static constexpr const char *T_only_once_headers[] = {
+ASYNCSRV_LITERAL const char *T_only_once_headers[] = {
   T_Accept_Ranges,     T_Content_Length,   T_Content_Type, T_Connection, T_CORS_ACAC, T_CORS_ACAH,     T_CORS_ACAM, T_CORS_ACAO,
   T_CORS_ACMA,         T_CORS_O,           T_Date,         T_DIGEST,     T_ETag,      T_Last_Modified, T_LOCATION,  T_retry_after,
   T_Transfer_Encoding, T_Content_Location, T_Server,       T_WWW_AUTH
