@@ -1977,10 +1977,6 @@ size_t AsyncWebSocket::printfAll_P(PGM_P formatP, ...) {
 }
 #endif
 
-const char __WS_STR_CONNECTION[] PROGMEM = {"Connection"};
-const char __WS_STR_UPGRADE[] PROGMEM = {"Upgrade"};
-const char __WS_STR_ORIGIN[] PROGMEM = {"Origin"};
-const char __WS_STR_COOKIE[] PROGMEM = {"Cookie"};
 const char __WS_STR_VERSION[] PROGMEM = {"Sec-WebSocket-Version"};
 const char __WS_STR_KEY[] PROGMEM = {"Sec-WebSocket-Key"};
 const char __WS_STR_PROTOCOL[] PROGMEM = {"Sec-WebSocket-Protocol"};
@@ -1989,15 +1985,11 @@ const char __WS_STR_UUID[] PROGMEM = {"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"};
 
 #define WS_STR_UUID_LEN 36
 
-#define WS_STR_CONNECTION FPSTR(__WS_STR_CONNECTION)
-#define WS_STR_UPGRADE    FPSTR(__WS_STR_UPGRADE)
-#define WS_STR_ORIGIN     FPSTR(__WS_STR_ORIGIN)
-#define WS_STR_COOKIE     FPSTR(__WS_STR_COOKIE)
-#define WS_STR_VERSION    FPSTR(__WS_STR_VERSION)
-#define WS_STR_KEY        FPSTR(__WS_STR_KEY)
-#define WS_STR_PROTOCOL   FPSTR(__WS_STR_PROTOCOL)
-#define WS_STR_ACCEPT     FPSTR(__WS_STR_ACCEPT)
-#define WS_STR_UUID       FPSTR(__WS_STR_UUID)
+#define WS_STR_VERSION  FPSTR(__WS_STR_VERSION)
+#define WS_STR_KEY      FPSTR(__WS_STR_KEY)
+#define WS_STR_PROTOCOL FPSTR(__WS_STR_PROTOCOL)
+#define WS_STR_ACCEPT   FPSTR(__WS_STR_ACCEPT)
+#define WS_STR_UUID     FPSTR(__WS_STR_UUID)
 
 bool AsyncWebSocket::canHandle(AsyncWebServerRequest *request) const {
   return _enabled && request->isWebSocketUpgrade() && request->url().equals(_url);
@@ -2099,8 +2091,8 @@ AsyncWebSocketResponse::AsyncWebSocketResponse(const String &key, AsyncWebSocket
   base64_init_encodestate(&b64state);
   int len = base64_encode_block((const char *)hash, 20, buffer, &b64state);
   len = base64_encode_blockend((buffer + len), &b64state);
-  addHeader(WS_STR_CONNECTION, WS_STR_UPGRADE);
-  addHeader(WS_STR_UPGRADE, T_WS);
+  addHeader(T_Connection, T_UPGRADE);
+  addHeader(T_UPGRADE, T_WS);
   addHeader(WS_STR_ACCEPT, buffer);
 }
 
