@@ -676,6 +676,7 @@ private:
   void _runMiddlewareChain();
   void _ready();   // received whole: wait for a turn
   void _handle();  // the server's queue gives this request its turn
+  void _runHandlerChain();
   void _callHandler();
   void _undefer();
   bool _isWaiting() const;
@@ -1531,6 +1532,9 @@ public:
 
   // For internal use only
   void _runChain(AsyncWebServerRequest *request, ArMiddlewareNext finalizer);
+  bool _isChainEmpty() const {
+    return _middlewares.empty();
+  }
 
 protected:
   std::list<AsyncMiddleware *> _middlewares;

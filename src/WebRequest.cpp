@@ -1245,18 +1245,23 @@ int AsyncWebServerRequest::_parseLine() {
   return 0;
 }
 
+// Handlers can need most of a small task's stack: an empty chain is not to take any.
 void AsyncWebServerRequest::_runMiddlewareChain() {
-  if (_handler && _handler->mustSkipServerMiddlewares()) {
-    _handler->_runChain(this, [this]() {
-      _callHandler();
-    });
+  if (_handler->mustSkipServerMiddlewares() || _server->_isChainEmpty()) {
+    _runHandlerChain();
   } else {
     _server->_runChain(this, [this]() {
-      if (_handler) {
-        _handler->_runChain(this, [this]() {
-          _callHandler();
-        });
-      }
+      _runHandlerChain();
+    });
+  }
+}
+
+void AsyncWebServerRequest::_runHandlerChain() {
+  if (_handler->_isChainEmpty()) {
+    _callHandler();
+  } else {
+    _handler->_runChain(this, [this]() {
+      _callHandler();
     });
   }
 }
