@@ -23,9 +23,8 @@
   ],
   "dependencies": [
     {
-      "owner": "ESP32Async",
       "name": "AsyncTCP",
-      "version": "^3.6.1",
+      "version": "https://github.com/ESP32Async/AsyncTCP.git#main",
       "platforms": [
         "espressif32",
         "espressif8266",
