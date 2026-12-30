@@ -2118,6 +2118,8 @@ public:
   size_t numClients() const;   // requests held, in any state
   size_t queueLength() const;  // requests waiting to be handled
 
+  void printStatus(Print &out) const;  // list the requests held
+
   tcp_state state() const {
     return static_cast<tcp_state>(_server.status());
   }

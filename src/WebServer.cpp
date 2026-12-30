@@ -294,6 +294,28 @@ size_t AsyncWebServer::numClients() const {
   return n;
 }
 
+void AsyncWebServer::printStatus(Print &out) const {
+  out.printf("Web server: %u requests, %u waiting\n", (unsigned)numClients(), (unsigned)queueLength());
+  for (size_t i = 0;; ++i) {
+    AsyncWebServerRequest *request;
+    uint8_t state;
+    {
+      // Not held while printing, which may be slow
+      lock_guard_type lock(_queueLock);
+      AsyncWebServerRequest *r = _requests;
+      for (size_t n = i; r && n; --n) {
+        r = r->_next;
+      }
+      if (!r) {
+        return;
+      }
+      request = r;
+      state = r->_parseState;
+    }
+    out.printf("- %p: state %u\n", static_cast<void *>(request), state);
+  }
+}
+
 size_t AsyncWebServer::queueLength() const {
   lock_guard_type lock(_queueLock);
   size_t n = 0;
