@@ -266,7 +266,10 @@ void AsyncWebServerRequest::_onPoll() noexcept {
     _server->_runQueue(false);
     return;
   }
-  if (_response && _client && _client->canSend()) {
+  if (!_sent || !_response || _response->_finished()) {
+    return;
+  }
+  if (_client && _client->canSend()) {
     _response->_ack(this, 0, 0);
     if (_response->_finished()) {
       _completeRequest();
@@ -276,7 +279,8 @@ void AsyncWebServerRequest::_onPoll() noexcept {
 
 void AsyncWebServerRequest::_onAck(size_t len, uint32_t time) noexcept {
   // os_printf("a:%u:%u\n", len, time);
-  if (!_response || _response->_finished()) {
+  // An ack missed before _sent costs a response at most one in-flight credit, and polls drive it on
+  if (!_sent || !_response || _response->_finished()) {
     return;
   }
 
@@ -1346,8 +1350,11 @@ void AsyncWebServerRequest::_send() {
     // here, we either have a response given from user or one of the two above
     _client->setRxTimeout(0);
     _response->_respond(this);
+    // This may not be the connection's task: once _sent is set, its events drive the response,
+    // unless it is finished already
+    bool const finished = _response->_finished();
     _sent = true;
-    if (_response->_finished()) {
+    if (finished) {
       _completeRequest();
     }
   }
