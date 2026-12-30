@@ -183,7 +183,7 @@ std::shared_ptr<AsyncWebServerRequest> AsyncWebServer::_nextRequest() {
   for (AsyncWebServerRequest *r = _requests; r; r = r->_next) {
     if (r->_isActive()) {
       ++active;
-    } else if (!next && r->_isWaiting()) {
+    } else if (!next && r->_isReady()) {
       next = r;
     }
   }
@@ -225,9 +225,19 @@ void AsyncWebServer::_runQueue(bool again) {
   for (;;) {
     // Each request is let go before the next is considered, so that one that has ended is freed
     while (std::shared_ptr<AsyncWebServerRequest> request = _nextRequest()) {
+      const auto before = _pass;
       request->_handle();
+      if (request->_isWaiting()) {
+        // It deferred.  If it also ran the queue, as by releasing something, another pass for that
+        // would only have it do so again.
+        lock_guard_type lock(_queueLock);
+        _pass = before;
+      }
     }
     lock_guard_type lock(_queueLock);
+    for (AsyncWebServerRequest *r = _requests; r; r = r->_next) {
+      r->_undefer();
+    }
     if (_pass == PASS_RUNNING) {
       _pass = PASS_IDLE;
       return;

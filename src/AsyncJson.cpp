@@ -179,7 +179,7 @@ void AsyncCallbackJsonWebHandler::handleRequest(AsyncWebServerRequest *request) 
     }
 #else
     DeserializationError error = request->contentType().equalsIgnoreCase(asyncsrv::T_application_msgpack)
-                                   ? deserializeMsgPack(doc, (uint8_t *)(request->_tempObject))
+                                   ? deserializeMsgPack(doc, (const uint8_t *)(request->_tempObject))
                                    : deserializeJson(doc, (const char *)request->_tempObject);
     if (!error) {
       JsonVariant json = doc.as<JsonVariant>();

@@ -24,8 +24,11 @@ enum {
   PARSE_REQ_HEADERS = 1,
   PARSE_REQ_BODY = 2,
   PARSE_REQ_END = 3,
-  PARSE_REQ_QUEUED,   // received whole, waiting for a turn
-  PARSE_REQ_HANDLING  // had its turn; stays so until the request ends
+  PARSE_REQ_QUEUED,      // received whole, waiting for a turn
+  PARSE_REQ_DEFERRED,    // the handler had its turn and wants another, in a later pass
+  PARSE_REQ_RETRY,       // waiting for that turn
+  PARSE_REQ_MIDDLEWARE,  // had its turn, but has not reached the handler
+  PARSE_REQ_HANDLING     // reached the handler; stays so until the request ends
 };
 
 // parse result for a request a hook already ended: sendEmptyResponse() sends nothing
@@ -1241,13 +1244,13 @@ int AsyncWebServerRequest::_parseLine() {
 void AsyncWebServerRequest::_runMiddlewareChain() {
   if (_handler && _handler->mustSkipServerMiddlewares()) {
     _handler->_runChain(this, [this]() {
-      _handler->handleRequest(this);
+      _callHandler();
     });
   } else {
     _server->_runChain(this, [this]() {
       if (_handler) {
         _handler->_runChain(this, [this]() {
-          _handler->handleRequest(this);
+          _callHandler();
         });
       }
     });
@@ -1261,17 +1264,52 @@ void AsyncWebServerRequest::_ready() {
 }
 
 void AsyncWebServerRequest::_handle() {
+  if (_parseState == PARSE_REQ_RETRY) {
+    _callHandler();  // the middleware let it through already
+  } else {
+    _parseState = PARSE_REQ_MIDDLEWARE;
+    _runMiddlewareChain();
+  }
+  if (_parseState == PARSE_REQ_DEFERRED) {
+    // The handler may have responded even so; it will again
+    delete _response;
+    _response = nullptr;
+  } else {
+    _send();
+  }
+}
+
+void AsyncWebServerRequest::_callHandler() {
   _parseState = PARSE_REQ_HANDLING;
-  _runMiddlewareChain();
-  _send();
+  _handler->handleRequest(this);
+}
+
+void AsyncWebServerRequest::deferResponse() {
+  // Before the handler, a retry would skip the middleware still to run, such as authentication
+  if (_parseState != PARSE_REQ_HANDLING || _sent || _paused || _response) {
+    async_ws_log_e("Only a handler that has not responded can defer");
+    return;
+  }
+  _parseState = PARSE_REQ_DEFERRED;
+}
+
+// Must hold the server's queue lock.
+void AsyncWebServerRequest::_undefer() {
+  if (_parseState == PARSE_REQ_DEFERRED) {
+    _parseState = PARSE_REQ_RETRY;
+  }
 }
 
 bool AsyncWebServerRequest::_isWaiting() const {
-  return _parseState == PARSE_REQ_QUEUED;
+  return _parseState == PARSE_REQ_QUEUED || _parseState == PARSE_REQ_DEFERRED || _parseState == PARSE_REQ_RETRY;
+}
+
+bool AsyncWebServerRequest::_isReady() const {
+  return _parseState == PARSE_REQ_QUEUED || _parseState == PARSE_REQ_RETRY;
 }
 
 bool AsyncWebServerRequest::_isActive() const {
-  return _parseState == PARSE_REQ_HANDLING;
+  return _parseState == PARSE_REQ_MIDDLEWARE || _parseState == PARSE_REQ_HANDLING;
 }
 
 // The shared pointers' deleter: the queue runs once the request's memory is back.

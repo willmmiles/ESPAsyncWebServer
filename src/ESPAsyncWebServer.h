@@ -676,7 +676,10 @@ private:
   void _runMiddlewareChain();
   void _ready();   // received whole: wait for a turn
   void _handle();  // the server's queue gives this request its turn
+  void _callHandler();
+  void _undefer();
   bool _isWaiting() const;
+  bool _isReady() const;  // waiting, and yet to have its turn in this pass
   bool _isActive() const;
   static void _destroy(AsyncWebServerRequest *request);
   static void _emptyResponseHead(char (&head)[96], int code);
@@ -1020,6 +1023,18 @@ public:
   bool isPaused() const {
     return _paused;
   }
+
+  /**
+   * @brief For a handler that cannot respond yet, as something it needs is in use: return after
+   * this, and the handler is called again later.  Other requests are handled meanwhile.  Any
+   * response the handler gives after this is dropped.
+   *
+   * The request keeps its place.  Its handler is called on each pass of the server's queue (see
+   * AsyncWebServer::processQueue()), so it should find out that it must defer before doing any work.
+   * Middleware is not run again.  As with pause(), it sees no response after next().
+   * @note Has no effect except in a handler that has neither responded nor paused the request.
+   */
+  void deferResponse();
 
   /**
    * @brief Sends a complete, pre-assembled response and ends the request.
@@ -2093,6 +2108,7 @@ public:
   /**
    * @brief Handle the waiting requests that the limits now allow, oldest first.
    *
+   * A handler that defers gives way to the next request, and is called again in the next pass.
    * This happens by itself as requests end, and on each waiting connection's poll. Call it to have
    * that happen sooner, when something the requests wait for has become available.
    * @warning The handlers run on the calling task.
