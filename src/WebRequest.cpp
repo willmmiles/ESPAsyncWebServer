@@ -23,7 +23,9 @@ enum {
   PARSE_REQ_START = 0,
   PARSE_REQ_HEADERS = 1,
   PARSE_REQ_BODY = 2,
-  PARSE_REQ_END = 3
+  PARSE_REQ_END = 3,
+  PARSE_REQ_QUEUED,   // received whole, waiting for a turn
+  PARSE_REQ_HANDLING  // had its turn; stays so until the request ends
 };
 
 // parse result for a request a hook already ended: sendEmptyResponse() sends nothing
@@ -175,8 +177,7 @@ void AsyncWebServerRequest::_onData(void *buf, size_t len) noexcept {
           return;
         }
         if (_parseState == PARSE_REQ_END) {
-          _runMiddlewareChain();
-          _send();
+          _ready();
           return;
         }
         if (++i < len) {
@@ -248,9 +249,7 @@ void AsyncWebServerRequest::_onData(void *buf, size_t len) noexcept {
         }
       }
       if (_parsedLength == _contentLength) {
-        _parseState = PARSE_REQ_END;
-        _runMiddlewareChain();
-        _send();
+        _ready();
       }
     }
     break;
@@ -260,6 +259,10 @@ void AsyncWebServerRequest::_onData(void *buf, size_t len) noexcept {
 void AsyncWebServerRequest::_onPoll() noexcept {
   std::shared_ptr<AsyncWebServerRequest> self = _this;  // Ensure we stay in scope over the function
   // os_printf("p\n");
+  if (_isWaiting()) {
+    _server->_runQueue(false);
+    return;
+  }
   if (_response && _client && _client->canSend()) {
     _response->_ack(this, 0, 0);
     if (_response->_finished()) {
@@ -289,6 +292,12 @@ void AsyncWebServerRequest::_completeRequest() {
     return;  // the failure already ended the connection
   }
   if (_response->_clientWillClose(_version)) {
+    if (_onDisconnectfn) {
+      _onDisconnectfn();  // the request ends here, not at the disconnect
+    }
+    // Callers may hold the request a while yet; the queue's next one may need what this holds
+    delete _response;
+    _response = nullptr;
     _leaveCloseToClient();
   } else {
     _client->close();  // the close ends the body
@@ -301,10 +310,7 @@ void AsyncWebServerRequest::_completeRequest() {
 // rx timeout closes it if the client does not.  Incoming data is acked and
 // dropped, as AsyncClient does with no onData handler.
 void AsyncWebServerRequest::_leaveCloseToClient() {
-  if (_onDisconnectfn) {
-    _onDisconnectfn();  // the request ends here, not at the disconnect
-  }
-  uint32_t const timeout = _server->_httpRxTimeout;
+  uint32_t const timeout = _server ? _server->_httpRxTimeout : 0;
   AsyncClient *c = clientRelease();  // may destroy this
   c->onDisconnect(
     [](void *, AsyncClient *c) {
@@ -336,6 +342,9 @@ void AsyncWebServerRequest::onDisconnect(ArDisconnectHandler fn) {
 
 void AsyncWebServerRequest::_onDisconnect() noexcept {
   async_ws_log_v("onDisconnect() cb for request: %s", _url.c_str());
+  if (_server) {
+    _server->_removeRequest(this);  // first, as the callback may run the queue
+  }
   if (_onDisconnectfn) {
     _onDisconnectfn();
   }
@@ -513,9 +522,7 @@ void AsyncWebServerRequest::_parseChunkedBytes(uint8_t *buf, size_t len) {
               // If we needed to support trailers, we would switch to
               // TRAILER state, but since we have no use case for them,
               // we just stop processing the body.
-              _parseState = PARSE_REQ_END;
-              _runMiddlewareChain();
-              _send();
+              _ready();
               return;
             }
             _chunkSize = 0;
@@ -1247,6 +1254,35 @@ void AsyncWebServerRequest::_runMiddlewareChain() {
   }
 }
 
+void AsyncWebServerRequest::_ready() {
+  _client->setRxTimeout(0);  // nothing more to receive, however long the wait
+  _parseState = PARSE_REQ_QUEUED;
+  _server->processQueue();
+}
+
+void AsyncWebServerRequest::_handle() {
+  _parseState = PARSE_REQ_HANDLING;
+  _runMiddlewareChain();
+  _send();
+}
+
+bool AsyncWebServerRequest::_isWaiting() const {
+  return _parseState == PARSE_REQ_QUEUED;
+}
+
+bool AsyncWebServerRequest::_isActive() const {
+  return _parseState == PARSE_REQ_HANDLING;
+}
+
+// The shared pointers' deleter: the queue runs once the request's memory is back.
+void AsyncWebServerRequest::_destroy(AsyncWebServerRequest *request) {
+  AsyncWebServer *server = request->_server;
+  delete request;
+  if (server) {
+    server->processQueue();
+  }
+}
+
 void AsyncWebServerRequest::_send() {
   if (!_sent && !_paused) {
     // async_ws_log_d("AsyncWebServerRequest::_send()");
@@ -1307,6 +1343,9 @@ void AsyncWebServerRequest::sendRawResponse(const char *response, bool expectCli
     // lwIP holds a copy once this returns, so nothing need wait for its ACK
     size_t const written = _client->write(response, len, ASYNC_WRITE_FLAG_COPY);
     if (expectClientClose && written == len) {
+      if (_onDisconnectfn) {
+        _onDisconnectfn();  // as in _completeRequest()
+      }
       _leaveCloseToClient();
     } else {
       _client->close();  // the close may be all that ends the response
@@ -1315,16 +1354,21 @@ void AsyncWebServerRequest::sendRawResponse(const char *response, bool expectCli
 }
 
 void AsyncWebServerRequest::sendEmptyResponse(int code) {
-  // Pieced together because snprintf_P() links in all of stdio on ESP8266, about 5 KB
-  char response[96];  // fits any int and the longest reason phrase (31)
-  strcpy_P(response, PSTR("HTTP/1.1 "));
-  itoa(code, response + strlen(response), 10);
-  strcat_P(response, PSTR(" "));
-  strcat_P(response, reinterpret_cast<const char *>(AsyncWebServerResponse::responseCodeToString(code)));
-  strcat_P(response, PSTR("\r\nConnection: close\r\n"));
-  strcat(response, T_Content_Length);
-  strcat_P(response, PSTR(": 0\r\n\r\n"));
+  char response[96];
+  _emptyResponseHead(response, code);
   sendRawResponse(response, true);
+}
+
+// `head` fits any int and the longest reason phrase (31)
+void AsyncWebServerRequest::_emptyResponseHead(char (&head)[96], int code) {
+  // Pieced together because snprintf_P() links in all of stdio on ESP8266, about 5 KB
+  strcpy_P(head, PSTR("HTTP/1.1 "));
+  itoa(code, head + strlen(head), 10);
+  strcat_P(head, PSTR(" "));
+  strcat_P(head, reinterpret_cast<const char *>(AsyncWebServerResponse::responseCodeToString(code)));
+  strcat_P(head, PSTR("\r\nConnection: close\r\n"));
+  strcat(head, T_Content_Length);
+  strcat_P(head, PSTR(": 0\r\n\r\n"));
 }
 
 size_t AsyncWebServerRequest::headers() const {
@@ -1795,6 +1839,9 @@ const char *AsyncWebServerRequest::requestedConnTypeToString() const {
 }
 
 AsyncClient *AsyncWebServerRequest::clientRelease() {
+  if (_server) {
+    _server->_removeRequest(this);
+  }
   AsyncClient *c = _client;
   _client = nullptr;
   // Ensure the client object no longer refers to us

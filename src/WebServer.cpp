@@ -20,7 +20,65 @@
 #error Platform not supported
 #endif
 
+#ifdef ESP32
+#include <esp_heap_caps.h>
+#endif
+
+// Smallest free block to accept or handle a request with, when the matching heap limit is set
+#ifndef ASYNCWEBSERVER_MINIMUM_ALLOC
+#ifdef ESP8266
+#define ASYNCWEBSERVER_MINIMUM_ALLOC 1024
+#else
+#define ASYNCWEBSERVER_MINIMUM_ALLOC 2048
+#endif
+#endif
+
 using namespace asyncsrv;
+
+#if defined(ESP32)
+// ESP.getFreeHeap() can count internal memory that malloc() does not use
+static size_t freeHeap() {
+  return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DEFAULT);
+}
+static bool hasFreeBlock() {
+  return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DEFAULT) >= ASYNCWEBSERVER_MINIMUM_ALLOC;
+}
+#elif defined(ESP8266)
+static size_t freeHeap() {
+  return ESP.getFreeHeap();
+}
+// ESP.getMaxFreeBlockSize() walks the whole heap, and links 1.7 KB of diagnostics
+static bool hasFreeBlock() {
+  void *volatile p = malloc(ASYNCWEBSERVER_MINIMUM_ALLOC);  // volatile, or the compiler may assume it succeeds
+  free(p);
+  return p;
+}
+#elif defined(LIBRETINY)
+static size_t freeHeap() {
+  return LT.getFreeHeap();
+}
+static bool hasFreeBlock() {
+  return LT.getMaxAllocHeap() >= ASYNCWEBSERVER_MINIMUM_ALLOC;
+}
+#elif defined(TARGET_RP2040) || defined(TARGET_RP2350) || defined(PICO_RP2040) || defined(PICO_RP2350)
+static size_t freeHeap() {
+  return rp2040.getFreeHeap();
+}
+static bool hasFreeBlock() {
+  return true;  // not available
+}
+#else
+static size_t freeHeap() {
+  return SIZE_MAX;
+}
+static bool hasFreeBlock() {
+  return true;
+}
+#endif
+
+static bool isHeapShort(size_t required) {
+  return required && (freeHeap() < required || !hasFreeBlock());
+}
 
 bool ON_STA_FILTER(AsyncWebServerRequest *request) {
 #if ASYNCWEBSERVER_WIFI_SUPPORTED
@@ -44,17 +102,195 @@ const char *fs::FileOpenMode::write = "w";
 const char *fs::FileOpenMode::append = "a";
 #endif
 
+// Answers 503 without creating a request.  Waits for the client to send: closing a connection
+// that has data unread resets it, and the client may lose the answer.
+void AsyncWebServer::_rejectClient(AsyncClient *c) {
+  c->onDisconnect(
+    [](void *, AsyncClient *c) {
+      delete c;
+    },
+    nullptr
+  );
+  c->onData(
+    [](void *, AsyncClient *c, void *, size_t) {
+      c->onData({}, nullptr);  // ignore the rest of the request
+      char head[96];
+      AsyncWebServerRequest::_emptyResponseHead(head, 503);
+      size_t const len = strlen(head);
+      // As for a request, leave the close to the client if the rx timeout guards against a silent one
+      if (c->write(head, len, ASYNC_WRITE_FLAG_COPY) < len || !c->getRxTimeout()) {
+        c->close();
+      }
+    },
+    nullptr
+  );
+}
+
 void AsyncWebServer::_onClientConnect(void *s, AsyncClient *c) {
   AsyncWebServer *server = static_cast<AsyncWebServer *>(s);
   if (c == NULL) {
     return;
   }
   c->setRxTimeout(server->_httpRxTimeout);
+  AsyncWebServerQueueLimits const limits = server->getQueueLimits();
+  if (limits.nMax && server->numClients() >= limits.nMax) {
+    async_ws_log_w("Too many requests");
+    _rejectClient(c);
+    return;
+  }
   std::shared_ptr<AsyncWebServerRequest> r = AsyncWebServerRequest::create(server, c);
   if (!r) {
     c->abort();
     delete c;
+    return;
   }
+  // Checked now, to count what the request itself takes
+  if (isHeapShort(limits.queueHeapRequired)) {
+    async_ws_log_w("Too little heap");
+    r->clientRelease();
+    r.reset();
+    _rejectClient(c);
+    return;
+  }
+  server->_addRequest(r.get());
+}
+
+void AsyncWebServer::_addRequest(AsyncWebServerRequest *request) {
+  lock_guard_type lock(_queueLock);
+  AsyncWebServerRequest **link = &_requests;
+  while (*link) {
+    link = &(*link)->_next;
+  }
+  *link = request;
+}
+
+// Must precede the request giving up its own reference: those listed can be shared.
+void AsyncWebServer::_removeRequest(AsyncWebServerRequest *request) {
+  lock_guard_type lock(_queueLock);
+  for (AsyncWebServerRequest **link = &_requests; *link; link = &(*link)->_next) {
+    if (*link == request) {
+      *link = request->_next;
+      return;
+    }
+  }
+}
+
+// The request to handle next, or null if none waits or the limits allow no more.
+std::shared_ptr<AsyncWebServerRequest> AsyncWebServer::_nextRequest() {
+  lock_guard_type lock(_queueLock);
+  size_t active = 0;
+  AsyncWebServerRequest *next = nullptr;
+  for (AsyncWebServerRequest *r = _requests; r; r = r->_next) {
+    if (r->_isActive()) {
+      ++active;
+    } else if (!next && r->_isWaiting()) {
+      next = r;
+    }
+  }
+  if (!next || (_limits.nParallel && active >= _limits.nParallel)) {
+    return {};
+  }
+  // Always allow one, or requests could wait for heap that none of them holds
+  if (active && isHeapShort(_limits.requestHeapRequired)) {
+    return {};
+  }
+  return next->shared_from_this();
+}
+
+void AsyncWebServer::processQueue() {
+  _runQueue(true);
+}
+
+// `again`: if a pass is under way, have another follow it.  Polls do not ask for that: they come
+// often enough that a slow pass might never end.
+void AsyncWebServer::_runQueue(bool again) {
+  {
+    lock_guard_type lock(_queueLock);
+    if (_pass != PASS_IDLE) {
+      if (again) {
+        _pass = PASS_AGAIN;
+      }
+      return;
+    }
+    // Without a pass, a request that becomes ready meanwhile is handled by its own task
+    AsyncWebServerRequest *r = _requests;
+    while (r && !r->_isWaiting()) {
+      r = r->_next;
+    }
+    if (!r) {
+      return;
+    }
+    _pass = PASS_RUNNING;
+  }
+  for (;;) {
+    // Each request is let go before the next is considered, so that one that has ended is freed
+    while (std::shared_ptr<AsyncWebServerRequest> request = _nextRequest()) {
+      request->_handle();
+    }
+    lock_guard_type lock(_queueLock);
+    if (_pass == PASS_RUNNING) {
+      _pass = PASS_IDLE;
+      return;
+    }
+    _pass = PASS_RUNNING;
+  }
+}
+
+// Leaves requests for `handler`, or for any if null, to the catch-all handler.
+void AsyncWebServer::_replaceHandler(AsyncWebHandler *handler) {
+  lock_guard_type lock(_queueLock);
+  for (AsyncWebServerRequest *r = _requests; r; r = r->_next) {
+    if (r->_handler && (!handler || r->_handler == handler)) {
+      r->_handler = _catchAllHandler.get();
+    }
+  }
+}
+
+// The application, or a connection not closed yet, may hold a request for longer than the server lives.
+void AsyncWebServer::_closeRequests() {
+  for (;;) {
+    std::shared_ptr<AsyncWebServerRequest> request;
+    {
+      lock_guard_type lock(_queueLock);
+      _pass = PASS_RUNNING;  // for good: those waiting are not to be handled
+      if (!_requests) {
+        return;
+      }
+      request = _requests->shared_from_this();
+      _requests = request->_next;
+      request->_server = nullptr;
+    }
+    request->abort();           // so that it neither waits nor can be answered
+    request->_client->abort();  // abort() leaves alone one whose response is under way
+  }
+}
+
+AsyncWebServerQueueLimits AsyncWebServer::getQueueLimits() const {
+  lock_guard_type lock(_queueLock);
+  return _limits;
+}
+
+void AsyncWebServer::setQueueLimits(const AsyncWebServerQueueLimits &limits) {
+  lock_guard_type lock(_queueLock);
+  _limits = limits;
+}
+
+size_t AsyncWebServer::numClients() const {
+  lock_guard_type lock(_queueLock);
+  size_t n = 0;
+  for (AsyncWebServerRequest *r = _requests; r; r = r->_next) {
+    ++n;
+  }
+  return n;
+}
+
+size_t AsyncWebServer::queueLength() const {
+  lock_guard_type lock(_queueLock);
+  size_t n = 0;
+  for (AsyncWebServerRequest *r = _requests; r; r = r->_next) {
+    n += r->_isWaiting();
+  }
+  return n;
 }
 
 AsyncWebServer::AsyncWebServer(uint16_t port) : AsyncWebServer(port, new AsyncCallbackWebHandler()) {}
@@ -70,9 +306,14 @@ AsyncWebServer::AsyncWebServer(uint16_t port, AsyncCallbackWebHandler &catchAllH
   _server.onClient(_onClientConnect, this);
 }
 
+AsyncWebServer::AsyncWebServer(uint16_t port, const AsyncWebServerQueueLimits &limits) : AsyncWebServer(port) {
+  _limits = limits;
+}
+
 AsyncWebServer::~AsyncWebServer() {
-  reset();
   end();
+  _closeRequests();
+  reset();
   _catchAllHandler = nullptr;
   delete _digest;
 }
@@ -171,6 +412,7 @@ AsyncWebHandler &AsyncWebServer::addHandler(AsyncWebHandler &handler) {
 bool AsyncWebServer::removeHandler(AsyncWebHandler *handler) {
   for (auto i = _handlers.begin(); i != _handlers.end(); ++i) {
     if (i->get() == handler) {
+      _replaceHandler(handler);
       // MaybeOwned destructor will delete if owned; non-owned entries are just removed
       _handlers.erase(i);
       return true;
@@ -271,15 +513,20 @@ AsyncWebHandler &AsyncWebServer::catchAllHandler() const {
 
 void AsyncWebServer::setCatchAllHandler(AsyncCallbackWebHandler *handler) {
   assert(handler != nullptr);
+  auto old = std::move(_catchAllHandler);
   _catchAllHandler = MaybeOwned<AsyncCallbackWebHandler>::adopt(handler);
+  _replaceHandler(old.get());
 }
 
 void AsyncWebServer::setCatchAllHandler(AsyncCallbackWebHandler &handler) {
+  auto old = std::move(_catchAllHandler);
   _catchAllHandler = MaybeOwned<AsyncCallbackWebHandler>::borrow(handler);
+  _replaceHandler(old.get());
 }
 
 void AsyncWebServer::reset() {
   _rewrites.clear();
+  _replaceHandler(nullptr);
   _handlers.clear();
   // Note: _catchAllHandler is intentionally NOT cleared here — it persists
   // across reset() calls (only its callbacks are cleared).

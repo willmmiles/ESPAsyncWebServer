@@ -574,7 +574,7 @@ class AsyncWebServerRequest {
 
 private:
   AsyncClient *_client;
-  AsyncWebServer *_server;
+  AsyncWebServer *_server;  // null once the server is gone
   AsyncWebHandler *_handler;
   AsyncWebServerResponse *_response;
   ArDisconnectHandler _onDisconnectfn;
@@ -582,6 +582,7 @@ private:
   bool _sent = false;                            // response is sent
   bool _paused = false;                          // request is paused (request continuation)
   std::shared_ptr<AsyncWebServerRequest> _this;  // shared pointer to this request
+  AsyncWebServerRequest *_next = nullptr;        // in the server's list, under its lock
 
   String _temp;
   uint8_t _parseState;
@@ -673,6 +674,12 @@ private:
 
   void _send();
   void _runMiddlewareChain();
+  void _ready();   // received whole: wait for a turn
+  void _handle();  // the server's queue gives this request its turn
+  bool _isWaiting() const;
+  bool _isActive() const;
+  static void _destroy(AsyncWebServerRequest *request);
+  static void _emptyResponseHead(char (&head)[96], int code);
 
   static bool _getEtag(File gzFile, char *eTag);
 
@@ -687,7 +694,7 @@ public:
   static std::shared_ptr<AsyncWebServerRequest> create(AsyncWebServer *server, AsyncClient *client) {
     AsyncWebServerRequest *req = new (std::nothrow) AsyncWebServerRequest(server, client);
     if (req) {
-      req->_this = std::shared_ptr<AsyncWebServerRequest>(req);  // store shared pointer to this request
+      req->_this = std::shared_ptr<AsyncWebServerRequest>(req, _destroy);  // store shared pointer to this request
       return req->_this;
     }
     return {};  // empty shared_ptr
@@ -1924,6 +1931,19 @@ typedef AsyncCallbackJsonWebHandler AsyncCallbackMessagePackWebHandler;
 
 #endif
 
+/**
+ * @brief Limits on the requests a server handles at once.  0 means no limit.
+ *
+ * A request counts from when its connection is accepted until its response has been written, or
+ * its connection becomes a WebSocket or an event source.
+ */
+struct AsyncWebServerQueueLimits {
+  size_t nParallel;            // Handle at most this many requests at once; the others wait.
+  size_t nMax;                 // Hold at most this many requests, in any state; answer others 503.
+  size_t queueHeapRequired;    // Answer a new connection 503 if accepting it leaves less free heap than this.
+  size_t requestHeapRequired;  // Handle a request only with this much free heap, or if no other is being handled.
+};
+
 class AsyncWebServer : public AsyncMiddlewareChain {
 protected:
   friend class AsyncWebServerRequest;
@@ -1954,7 +1974,25 @@ protected:
   };
   DigestAuthContext *_digest = nullptr;
 
+  // Every request that has its connection, oldest first
+  AsyncWebServerRequest *_requests = nullptr;
+  AsyncWebServerQueueLimits _limits{};
+  mutable asyncsrv::mutex_type _queueLock;
+  enum : uint8_t {
+    PASS_IDLE,
+    PASS_RUNNING,
+    PASS_AGAIN,  // running, and something changed meanwhile: run again
+  } _pass = PASS_IDLE;
+
+  void _addRequest(AsyncWebServerRequest *request);
+  void _removeRequest(AsyncWebServerRequest *request);
+  std::shared_ptr<AsyncWebServerRequest> _nextRequest();
+  void _runQueue(bool again);
+  void _replaceHandler(AsyncWebHandler *handler);
+  void _closeRequests();
+
   static void _onClientConnect(void *s, AsyncClient *c);
+  static void _rejectClient(AsyncClient *c);
 
   /**
    * @brief Digest auth context, initializing it on first use.
@@ -2023,6 +2061,11 @@ public:
    */
   AsyncWebServer(uint16_t port, AsyncCallbackWebHandler &catchAllHandler);
 
+  /**
+   * @brief Construct a server with a default catch-all handler that limits the requests it handles at once.
+   */
+  AsyncWebServer(uint16_t port, const AsyncWebServerQueueLimits &limits);
+
   ~AsyncWebServer();
 
   void begin();
@@ -2043,6 +2086,21 @@ public:
   void setDefaultHTTPRxTimeout(uint32_t seconds) {
     _httpRxTimeout = seconds;
   }
+
+  AsyncWebServerQueueLimits getQueueLimits() const;
+  void setQueueLimits(const AsyncWebServerQueueLimits &limits);
+
+  /**
+   * @brief Handle the waiting requests that the limits now allow, oldest first.
+   *
+   * This happens by itself as requests end, and on each waiting connection's poll. Call it to have
+   * that happen sooner, when something the requests wait for has become available.
+   * @warning The handlers run on the calling task.
+   */
+  void processQueue();
+
+  size_t numClients() const;   // requests held, in any state
+  size_t queueLength() const;  // requests waiting to be handled
 
   tcp_state state() const {
     return static_cast<tcp_state>(_server.status());
