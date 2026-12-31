@@ -6,6 +6,7 @@
 #include "WebAuthentication.h"
 #include "WebHandlerImpl.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -27,7 +28,8 @@
 // Smallest free block to accept or handle a request with, when the matching heap limit is set
 #ifndef ASYNCWEBSERVER_MINIMUM_ALLOC
 #ifdef ESP8266
-#define ASYNCWEBSERVER_MINIMUM_ALLOC 1024
+// LwIP allocates a whole frame for any segment: the MSS, and up to 126 bytes of headers and pbuf
+#define ASYNCWEBSERVER_MINIMUM_ALLOC std::max(1024, TCP_MSS + 128)
 #else
 #define ASYNCWEBSERVER_MINIMUM_ALLOC 2048
 #endif
