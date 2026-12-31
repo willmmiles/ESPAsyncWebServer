@@ -442,11 +442,15 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
 
       if (_send_buffer_len && _send_buffer) {
         // data is pending in buffer from a previous call or previous iteration; attempt to send it
-        size_t const added_len = request->client()->add(
-          reinterpret_cast<char *>(_send_buffer.get() + _send_buffer_offset), _send_buffer_len - _send_buffer_offset, ASYNC_WRITE_FLAG_COPY
-        );
+        const char *const pending = reinterpret_cast<const char *>(_send_buffer.get() + _send_buffer_offset);
+        size_t const pending_len = _send_buffer_len - _send_buffer_offset;
+        size_t added_len = request->client()->add(pending, pending_len, ASYNC_WRITE_FLAG_COPY);
+        if (!added_len && pending_len > CONFIG_LWIP_TCP_MSS) {
+          // LwIP takes all of a write or none of it: there may still be memory for one segment
+          added_len = request->client()->add(pending, CONFIG_LWIP_TCP_MSS, ASYNC_WRITE_FLAG_COPY);
+        }
         payloadlen += added_len;
-        if (added_len != _send_buffer_len - _send_buffer_offset) {
+        if (added_len != pending_len) {
           // we were not able to add entire buffer's content to tcp buffs, leave it for later
           // (this should not happen normally unless connection's TCP window suddenly changed from remote or mem pressure)
           _send_buffer_offset += added_len;
