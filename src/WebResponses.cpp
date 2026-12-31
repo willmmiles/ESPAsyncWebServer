@@ -478,6 +478,10 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
         }
       }
       _send_buffer.reset(new (std::nothrow) uint8_t[buf_size]);
+      if (!_send_buffer && buf_size > CONFIG_LWIP_TCP_MSS) {
+        buf_size = CONFIG_LWIP_TCP_MSS;
+        _send_buffer.reset(new (std::nothrow) uint8_t[buf_size]);
+      }
       if (!_send_buffer) {
         break;  // OOM
       }
