@@ -79,7 +79,7 @@ private:
   // so by gaining performance in one place, we'll lose it in another.
   std::vector<uint8_t> _cache;
   // intermediate buffer to copy outbound data to, also it will keep pending data between _send calls
-  std::unique_ptr<std::array<uint8_t, ASYNC_RESPONCE_BUFF_SIZE> > _send_buffer;
+  std::unique_ptr<uint8_t[]> _send_buffer;
   // buffer data size specifiers
   size_t _send_buffer_offset{0}, _send_buffer_len{0};
   size_t _readDataFromCacheOrContent(uint8_t *data, const size_t len);

@@ -443,7 +443,7 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
       if (_send_buffer_len && _send_buffer) {
         // data is pending in buffer from a previous call or previous iteration; attempt to send it
         size_t const added_len = request->client()->add(
-          reinterpret_cast<char *>(_send_buffer->data() + _send_buffer_offset), _send_buffer_len - _send_buffer_offset, ASYNC_WRITE_FLAG_COPY
+          reinterpret_cast<char *>(_send_buffer.get() + _send_buffer_offset), _send_buffer_len - _send_buffer_offset, ASYNC_WRITE_FLAG_COPY
         );
         payloadlen += added_len;
         if (added_len != _send_buffer_len - _send_buffer_offset) {
@@ -453,6 +453,7 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
           break;
         } else {
           _send_buffer_len = _send_buffer_offset = 0;  // consider buffer empty
+          _send_buffer.reset();                        // the next pass may need a different size
         }
         tcp_win -= added_len;
       }
@@ -466,33 +467,36 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
         break;
       }
 
-      // Allocate send buffer if necessary
-      if (!_send_buffer) {
-        auto p = new (std::nothrow) std::array<uint8_t, ASYNC_RESPONCE_BUFF_SIZE>;
-        if (p) {
-          _send_buffer.reset(p);
-          _send_buffer_len = _send_buffer_offset = 0;
-        } else {
-          break;  // OOM
+      // Take only the memory this pass can use. With a known content-length (example: Json response) that is at most the remaining length.
+      // For a template (HTTP/1.0 client) _contentLength is the size of the template, the finished page can be longer and must not be cut.
+      size_t buf_size = std::min<size_t>(ASYNC_RESPONCE_BUFF_SIZE, tcp_win);
+      if (!_chunked && _contentLength && !_callback) {
+        buf_size = _contentLength > _sentLength ? std::min(buf_size, _contentLength - _sentLength) : 0;
+        if (!buf_size) {
+          _state = RESPONSE_WAIT_ACK;
+          break;
         }
+      }
+      _send_buffer.reset(new (std::nothrow) uint8_t[buf_size]);
+      if (!_send_buffer) {
+        break;  // OOM
       }
 
       if (_chunked) {
         // HTTP 1.1 allows leading zeros in chunk length. Or spaces may be added.
         // See https://datatracker.ietf.org/doc/html/rfc9112#section-7.1
-        size_t const readLen =
-          _fillBufferAndProcessTemplates(_send_buffer->data() + 6, std::min(_send_buffer->size(), tcp_win) - 8);  // reserve 8 bytes for chunk size data
+        size_t const readLen = _fillBufferAndProcessTemplates(_send_buffer.get() + 6, buf_size - 8);  // reserve 8 bytes for chunk size data
         if (readLen != RESPONSE_TRY_AGAIN) {
           // Write 4 hex digits directly without null terminator
-          _send_buffer->data()[0] = asyncsrv::T_hex_chars[(readLen >> 12) & 0xF];
-          _send_buffer->data()[1] = asyncsrv::T_hex_chars[(readLen >> 8) & 0xF];
-          _send_buffer->data()[2] = asyncsrv::T_hex_chars[(readLen >> 4) & 0xF];
-          _send_buffer->data()[3] = asyncsrv::T_hex_chars[readLen & 0xF];
-          _send_buffer->data()[4] = '\r';
-          _send_buffer->data()[5] = '\n';
+          _send_buffer[0] = asyncsrv::T_hex_chars[(readLen >> 12) & 0xF];
+          _send_buffer[1] = asyncsrv::T_hex_chars[(readLen >> 8) & 0xF];
+          _send_buffer[2] = asyncsrv::T_hex_chars[(readLen >> 4) & 0xF];
+          _send_buffer[3] = asyncsrv::T_hex_chars[readLen & 0xF];
+          _send_buffer[4] = '\r';
+          _send_buffer[5] = '\n';
           // data (readLen bytes) is already there
-          _send_buffer->at(readLen + 6) = '\r';
-          _send_buffer->at(readLen + 7) = '\n';
+          _send_buffer[readLen + 6] = '\r';
+          _send_buffer[readLen + 7] = '\n';
           _send_buffer_len += readLen + 8;  // set buffers's size to match added data
           _sentLength += readLen;           // data is not sent yet, but we won't get a chance to count this later properly for chunked data
           if (!readLen) {
@@ -501,16 +505,7 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
           }
         }
       } else {
-        // Non-chunked data. We can either have a response:
-        // - with a known content-length (example: Json response), in that case we pass the remaining length if lower than tcp_win
-        // - or with unknown content-length (see LargeResponse example, like ESP32Cam with streaming), in that case we just fill as much as tcp_win allows
-        // - or made from a template (HTTP/1.0 client): _contentLength is the size of the template then, the finished page can be longer and must not be cut
-        size_t maxLen = std::min(_send_buffer->size(), tcp_win);
-        if (_contentLength && !_callback) {
-          maxLen = _contentLength > _sentLength ? std::min(maxLen, _contentLength - _sentLength) : 0;
-        }
-
-        size_t const readLen = _fillBufferAndProcessTemplates(_send_buffer->data(), maxLen);
+        size_t const readLen = _fillBufferAndProcessTemplates(_send_buffer.get(), buf_size);
 
         if (readLen == 0) {
           // no more data to send
