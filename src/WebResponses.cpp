@@ -20,6 +20,16 @@
 
 using namespace asyncsrv;
 
+// Heap that send buffers leave free.  The Wi-Fi driver of the ESP8266 does not check its allocations, and small ones
+// of this library cannot fail safely.  A response can always wait.  0 for no reserve; others need ESP.getFreeHeap().
+#ifndef ASYNCWEBSERVER_HEAP_RESERVE
+#ifdef ESP8266
+#define ASYNCWEBSERVER_HEAP_RESERVE 2048
+#else
+#define ASYNCWEBSERVER_HEAP_RESERVE 0
+#endif
+#endif
+
 /*
  * Abstract Response
  *
@@ -481,6 +491,15 @@ size_t AsyncAbstractResponse::write_send_buffs(AsyncWebServerRequest *request, s
           break;
         }
       }
+#if ASYNCWEBSERVER_HEAP_RESERVE
+      // Leave the reserve to those who cannot wait.  LwIP takes a copy, so this costs twice the buffer until it is sent.
+      size_t const heap = ESP.getFreeHeap();
+      size_t const share = heap > ASYNCWEBSERVER_HEAP_RESERVE ? (heap - ASYNCWEBSERVER_HEAP_RESERVE) / 2 : 0;
+      if (share < std::min<size_t>(buf_size, 256)) {
+        break;  // too little to be worth a segment: wait for memory
+      }
+      buf_size = std::min(buf_size, share);
+#endif
       _send_buffer.reset(new (std::nothrow) uint8_t[buf_size]);
       if (!_send_buffer && buf_size > CONFIG_LWIP_TCP_MSS) {
         buf_size = CONFIG_LWIP_TCP_MSS;
